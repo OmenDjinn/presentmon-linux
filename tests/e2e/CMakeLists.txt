@@ -2,7 +2,7 @@
 # on the real desktop (Wayland, GPU).  One ctest entry per module.  All of them are labelled "live" and take the
 # "desktop" resource lock, because they open windows and measure frame timing.  They skip (ctest "skipped", exit code 77 from runtests.py) when there is no Wayland session or the displays are asleep.
 #
-#   ctest --test-dir <build> -L e2e --output-on-failure        # whole suite, about 4-5 minutes
+#   ctest --test-dir <build> -L e2e --output-on-failure        # whole suite: about 20 minutes, 14 of them fg_cap
 #   PML_DESKTOP_LOCK=/path/to/lockfile  makes every scenario hold an flock while it runs (shared desktops)
 find_package(Python3 COMPONENTS Interpreter)
 if(NOT Python3_FOUND)
@@ -35,4 +35,5 @@ pml_add_e2e(multiprocess 120)
 pml_add_e2e(mangohud      90)
 pml_add_e2e(overhead     240)
 pml_add_e2e(cap          900)   # frame caps; the comparisons skip on a shared desktop (PML_E2E_SHARED_DESKTOP=1)
+pml_add_e2e(fg_cap       1800)  # frame cap with frame generation (vk_truth --framegen); also skips on a shared desktop
 pml_add_e2e(proton       300)   # skips without a GE-Proton (DXVK 3.x) or without bin/d3d11_truth.exe

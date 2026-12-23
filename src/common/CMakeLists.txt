@@ -6,6 +6,7 @@ add_library(pml_common STATIC
 	process_info.cpp
 	drm_outputs.cpp
 	include/pml/protocol.hpp
+	include/pml/fg_status.hpp
 	include/pml/shm.hpp
 	include/pml/clock.hpp
 	include/pml/process_info.hpp

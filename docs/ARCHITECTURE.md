@@ -98,7 +98,8 @@ to `QUEUE_OPERATIONS_END` and leave every display column `NA`, rather than inven
 | `vkQueuePresentKHR` | `CLOCK_MONOTONIC` at entry and exit (`presentStartTime`, `timeInPresent`). Attaches a `VkPresentTimingsInfoEXT` request. Reuses the app's present_id2 if it has one, otherwise injects our own ID. |
 | `vkCreateSwapchainKHR` | Adds `PRESENT_TIMING_BIT`/`PRESENT_ID_2_BIT`. Records present mode, image count, format, extent and the engine name (`VkApplicationInfo.pEngineName == "DXVK"` gives Runtime = DXVK). |
 | `vkQueueSubmit` / `vkQueueSubmit2` (+`KHR`) | Wraps each batch with one pre-recorded command buffer of the layer before (resets its two queries, `TOP_OF_PIPE` timestamp) and one after (`BOTTOM_OF_PIPE` timestamp), on every graphics/compute queue (DXVK uses async compute too). The app's command buffers are never touched. See "GPU timestamps" below. |
-| `vkSetLatencyMarkerNV`, `vkLatencySleepNV` | Reflex markers forwarded by DXVK/dxvk-nvapi: sim start/end, render submit, input sample, PC-latency ping, sleep start/end. |
+| `vkSetLatencySleepModeNV`, `vkLatencySleepNV` | The app's Reflex sleep mode and sleeps (DXVK/dxvk-nvapi, vkd3d-proton, native): the frame cap merges its interval into the mode and counts the presents per game frame from the sleeps (3.4.2). |
+| `vkSetLatencyMarkerNV` | Passed on unchanged. With a cap in use, the `presentID` of the out-of-band present markers is read: presents marked as one game frame's tell which frames the driver spaces by the Reflex interval (3.4.2, "Frame generation"). |
 | `vkGetPastPresentationTimingEXT`, `vkSetSwapchainPresentTimingQueueSizeEXT` | The app uses present_timing itself: DXVK 3.1 sets a queue size, attaches `VkPresentTimingInfoEXT` (one stage) to every present and polls `vkGetPastPresentationTimingEXT` every frame for its frame pacing and DXGI frame statistics. The layer owns the driver's feedback queue and serves the app from a cache, so neither side steals the other's results (see below). |
 
 - **No worker thread in M1.** Feedback is polled at present time (inside our `vkQueuePresentKHR` hook, and inside
@@ -436,13 +437,23 @@ The margin follows the p99 of wake-up lateness (re-derived every 32 sleeps, 30 u
 (seccomp) falls back to `nanosleep`, else spins and is logged; an interval is never longer than 1 s.
 
 **Where it waits** (one plan per `vkQueuePresentKHR`, for the call's largest swapchain), in this order:
-1. **Reflex** (`VK_NV_low_latency2`), late placement only: the app called `vkLatencySleepNV` in the last 500 ms, so
-   its own sleep paces the game thread. Early placement never uses it: a Reflex interval spaces the frames' starts,
+Placements use RivaTuner's names for the same ideas (its author, Unwinder: async and back edge sync wait right
+after Present() and flatten frame start to frame start, front edge sync waits right before Present() and flattens
+present to present): **async** (`late`, the default, as in RTSS) puts the frames' *starts* on an even cadence, so the
+game's uneven CPU work per frame shows in the present intervals, and after a frame later than its slot the cadence
+carries on from it; **back edge sync** (`back`) is the same on a fixed clock: a late frame's successor waits for the
+clock's next tick, the missed ticks skipped (`FrameLimiter::setClockSync`), so frames keep one phase at up to an
+interval more after each hitch; **front edge sync** (`early`) puts the *presents* on the grid (flat present intervals,
+1 % / 0.1 % lows at the average) and costs about a frame of latency; **predictive edge sync** (`predictive`, ours)
+is front edge sync whose frames also start just in time (below).
+1. **Reflex** (`VK_NV_low_latency2`), async and back edge placement only: the app called `vkLatencySleepNV` in the last 500 ms, so
+   its own sleep paces the game thread. Front edge and predictive placement never use it (but for a Reflex game's first 16 frames and where frame generation makes them fall back to async, below): a Reflex interval spaces the frames' starts,
    not their presents, so a game with uneven CPU work per frame still presents unevenly (docs/FINDINGS.md 6). The layer sends the app's sleep mode with `minimumIntervalUs = max(app, ceil(1e6 / cap))`
    (the app's own lower cap stays) and waits nowhere else. Committed only when the driver accepts it (else the
    present-side wait covers and the layer retries every second); the app's mode is restored when the cap goes.
-   NVIDIA 615 enforces the interval even with `lowLatencyMode` false, about 0.5 % long (10.05 ms for 10 ms).
-2. **Frame-thread hold** (late placement): the app has a frame-pacing thread that releases its game thread, and the
+   NVIDIA (615, 620) enforces the interval even with `lowLatencyMode` false, a constant 0.05 ms long (10.05 ms for
+   10 ms, 16.72 ms for 16.67 ms).
+2. **Frame-thread hold** (async and back edge placement; predictive uses it for its frame-start delay): the app has a frame-pacing thread that releases its game thread, and the
    layer holds that thread instead of the present (`SwapchainState::FrameHold`), as DXVK's and vkd3d-proton's own
    limiters do:
    - the app blocks in `vkWaitForPresentKHR`/`2KHR` (timeout >= 100 ms) for 8+ presents in a row
@@ -459,11 +470,148 @@ The margin follows the p99 of wake-up lateness (re-derived every 32 sleeps, 30 u
      holding: on DXVK's submit thread it became the pacer itself (presents every 0.95 T, the hold re-anchoring).
      The library is linked `-z nodelete` (the loader unloads layers with the last instance; the DRM thread may
      still run its code).
-3. **Late** (default placement): after the driver's present returned, inside the app's call.
-4. **Early**: before the driver's present (most even present spacing, about a frame more latency).
-No two of them cap one frame. Records carry `capWaitNs` and `kFrameCapWait` / `kFrameCapReflex` (a hold counts into
-the next present's record); `presentStartNs`/`presentEndNs` stay the app's view of its call (a wait inside it is
-time in Present(), as in PresentMon on Windows).
+3. **Late** (async, the default; back edge with clock sync): after the driver's present returned, inside the app's
+   call. The frame-thread holds (2) use the same limiter, with clock sync for back edge.
+4. **Early** (front edge): before the driver's present (most even present spacing, about a frame more latency).
+5. **Predictive**: the early wait before the driver's present, and the release of the game's next frame delayed to
+   `next deadline - lead` (`EdgePredictor`, `frame_limiter.hpp`): after the driver's present inside the app's call,
+   or, when the app has a frame-pacing thread (2), as that hold (`FrameHold::predictive`: it sleeps to the target
+   the present path publishes, with no grid of its own, so the present-side wait stays the only pacer). The lead is a
+   controller on each present's slack (deadline - arrival), not a model of the frame, because the frame a release
+   starts is presented one slot later natively and two under DXVK: it starts at one interval (no delay); after each
+   window of ~1 s (round(1 s / T) presents within [32, 256]) it moves half the way towards the lead at which the
+   window's slowest frame would have arrived `margin` (500 us + 1/8 of the slack spread, at most T/4) before its
+   deadline, slewed down at most max(50 us, T/64) per present (a lower lead lengthens the game's own frame step once by
+   the change: one 4.6 ms jump measured unslewed); a late present raises it at once by its lateness + margin
+   (relative to the lowest lead of the last 3 presents) and starts a new window. Bounds [-T, 2T]; a delay is at most
+   2T. A hitch longer than T gives front edge sync for a window; a game slower than the cap is never delayed.
+   Window, margin, half steps and slew are design choices (measured below). Under DXVK the slack reads ~T while a
+   frame waits in its queue ahead of the submit thread, so the lead converges in about 6 s, and draining that queued
+   frame costs one late frame once (the game thread waits one extra slot). Prior art: Special K's "delay bias" splits
+   its wait around the frame by a hand-set share; Reflex/LatencyFleX predict frame time but pace starts only.
+No two of them cap one frame (predictive's start delay paces nothing: it only moves the start within the interval).
+Records carry `capWaitNs` and `kFrameCapWait` / `kFrameCapReflex` (a hold counts into the next present's record).
+`presentStartNs`/`presentEndNs` are the app's view of its call, with an async / back edge wait inside it (time in Present(),
+as a driver's limiter for PresentMon on Windows); a front edge wait (early, predictive) comes before
+`presentStartNs`, as RivaTuner's front edge wait comes before Present() for PresentMon on Windows. So
+`MsBetweenPresents` and the lows from it are the spacing the frames leave with, which front edge sync evens out
+(with the wait inside, they showed the app's CPU-time jitter however even the presents were).
+
+**Frame generation** (`fg_detect.*`, `pml/fg_status.hpp`). Research (2026-12): no Linux limiter knows about
+generated frames. A wait in a `vkQueuePresentKHR` that carries them holds real and generated frames alike: it adds
+latency and, between the presents of one game frame, undoes the generator's own pacing. So the cap is the
+**presented** rate, the game's frames are paced at cap / N (N = presented frames per game frame; the interval above
+becomes N / cap, the Reflex interval `ceil(1e6 N / cap)`), and the layer waits only where a game frame ends.
+One exception, measured on DLSS frame generation (docs/FINDINGS.md 6): there the driver spaces the *presented*
+frames by the Reflex interval, so the interval must be `ceil(1e6 / cap)` whatever N is. `FgPaceProbe` decides it
+per swapchain from the game's out-of-band present markers (presents of one game frame carry one id) and from the
+gaps between presents under the interval in force; the timing has the last word (a verdict from the timing alone
+is kept only when the presents then follow the shorter interval). Only the Reflex interval and the rate shown
+follow it; where the layer waits at a present, N / cap stays.
+What it can tell is S, the presents it sees per game frame, counted between the game's `vkLatencySleepNV` calls
+(each one starts a game frame). A generator *below* the layer (NVIDIA Smooth Motion, lsfg-vk loaded after it) is
+invisible (S = 1); its multiplier is set by hand (`--fg N`).
+
+| The layer sees | Cap |
+|---|---|
+| one present per game frame, no multiplier set | as without frame generation (N = 1, the plan above, unchanged) |
+| one present per game frame, `--fg N` ("above": the generator is below the layer) | the plan above at N / cap, every placement (the back edge clock and the predictor run on game frames) |
+| S >= 2 presents per game frame on the thread that calls the Reflex sleep ("burst") | N = S (or `--fg`). Reflex interval first; else one late wait after the S-th present of each game frame (`GroupGate`, re-armed by every Reflex sleep). Back edge keeps its clock (one tick per game frame, the S-th present waits for it). Never front edge or predictive (a wait before a present would sit between a game frame's presents; async is used and the status says so), no frame-thread hold, no compositor gap |
+| S >= 2 presents per game frame from another thread, Reflex in use. Evenly spaced (the generator paces them itself) or in bunches (handed over at once; a driver could space them out, `VK_NV_present_metering` exists on this machine for that, its effect was not observed: docs/FINDINGS.md 6) | N = S (or `--fg`). Reflex interval only: a wait in that thread's present sits between a game frame's presents either way |
+| presents from a generator's presenter thread (thread name `AMD FSR Present...`, FSR 3) without Reflex | **not applied**: every place the layer could wait holds generated frames. The status says so and why |
+| the count is open ("settling"): S changed, more presents came than game frames, or a generator was counted and the game's Reflex sleeps stopped | Reflex interval only, at N = 1 or the `--fg` multiplier (nothing counted yet has no N); present waits and holds are off until S is counted again, for a bounded time (below) |
+
+- Counting (`FgClassifier`): windows of 16 game frames; a window counts ("clean") when its presents are within 2 of
+  S x 16. Presents from another thread than the Reflex sleep's do not come in order with the sleeps (a game frame's
+  presents that land on a sleep fall into either window, all S when they come back to back): a window with any of
+  those counts within max(2, S). 3 clean windows with the same S fix S (a window that is not clean takes one back; 6
+  while S changed more than 3 times in 10 s). Once fixed, S ends with a clean window of another count, or with 4
+  unclean windows in a row that show more presents than S x 16 or round to another S. Unclean windows with fewer
+  presents that still round to S keep it and restart the 4 (generated frames left out in a hitch; the presented rate
+  is then below the cap), and windows without presents (a minimized game) say nothing. Until S is counted, N is 1
+  (or the `--fg` multiplier): a generator the layer has not counted yet runs at up to S x cap for those 48 to 64
+  game frames (through the Reflex interval). `--fg N` avoids that.
+- Before the first window: with the game's Reflex sleeps fresh and no window with a present ended yet (a game just
+  started, a cap just switched on, sleeps that come back after 500 ms without a count), nothing says whether a
+  generator presents. The layout is "settling" for those 16 game frames: no wait in a present, no hold, no front edge
+  wait; the Reflex interval carries the cap at N = 1 or the `--fg` multiplier. A cap switched on in a running game
+  takes the game's last Reflex sleep (if younger than 500 ms) as the start of that window, so its first presents
+  are covered too. Measured before this rule (docs/FINDINGS.md 6): the plain cap's wait reached the first 10
+  presents of a presenter thread at 2x and the game needed 4.7 s to get its rate back.
+  Front edge and predictive placement take the Reflex interval for those frames too (the status says that they are
+  not possible and async is used), then wait at the present as asked; the predictor starts over each time.
+  The cost, a design choice: where the Reflex interval is not used (`--no-reflex`, or refused by the driver) a
+  game without frame generation is uncapped for its first 16 frames, and a generator whose presents
+  come from the game's own thread until S is counted (48 game frames: nothing waits while more presents come than
+  game frames, below). A layout set by hand (`--fg-layer`, with `--fg N`) has no such phase, nor has `--fg off`,
+  nor a game that never calls the Reflex sleep.
+  Reflex sleeps older than 500 ms count as stopped; S then stays for 5 s (loading screens, menus). A window's next
+  swapchain starts with the previous one's S and its age (by `oldSwapchain`, else the last swapchain destroyed on
+  the same surface: a resolution change does not count again, and S does not outlive 5 s without Reflex sleeps by
+  being handed on).
+  The thread that calls the Reflex sleep may change from one game frame to the next: S is counted all the same,
+  but such a window is not one of presents on the thread that starts the game frame, so it never leads to the wait
+  after a game frame's last present (Reflex interval only).
+  A changed count (generation switched on or off, another multiplier) is taken after 3 windows of the new one, 48
+  to 64 game frames. A generator switched on is covered below. One switched off: for up to 2 windows the old S
+  stays in use (through the Reflex sleep the game stays at cap / S; where the wait after the last present carries
+  the cap, no present is the S-th any more and nothing waits), then the count is open until 1 is counted.
+- Between counts no wait may land among generated frames:
+  - A window in progress that is more than 4 presents ahead of S (of 1 while nothing is counted) switches the
+    present waits and holds off at once, not at the window's end: a generator switched on shows after 5 game
+    frames at 2x (3 at 3x, 2 at 4x). A window that ends within those starts the comparison again, so at worst
+    it is 9, 5 and 3. Fewer cannot be told from a thread that hands over queued frames after a hitch, so those
+    first frames can still get a wait.
+    Game frames that began since the last Reflex sleep without one count too, at the recent time between sleeps
+    (the mean of the middle half of the last 16: a hitch, one short frame or frame times that alternate between
+    two values do not move it). So a game that stops its Reflex sleeps and goes on presenting is not taken for a
+    generator switching on. Without Reflex sleeps in the last 500 ms "ahead of S" says nothing (the window does
+    not end any more), and the first sleep after such a pause starts a window from zero.
+  - An open count stays "settling" for at most 8 windows (windows without any present are not among them).
+    Presents and Reflex sleeps that fit no whole number for that long (a game that presents 1.5 times per sleep)
+    are not a generator's: the plain cap returns and stays until a count opens it again. That limit is for a
+    count that never showed a generator. Once S >= 2 was counted on the swapchain, an open count stays
+    "settling" (Reflex interval only) for as long as the Reflex sleeps go on, also past the 8 windows: the plain
+    cap's waits would sit between generated frames.
+  - Once S >= 2 was counted, "settling" outlives the Reflex sleeps: a game that stops them while its generator
+    keeps presenting gets no present waits back until one present per game frame is counted, the swapchain ends,
+    or 30 s passed since the last Reflex sleep. The status says that the Reflex calls stopped. After the 30 s the
+    plain cap is back: a game whose generation and Reflex were both switched off must not stay uncapped. A
+    generator that still presents then gets waits between its frames, unless its thread has the known name (FSR
+    3) or a layout is set by hand (`--fg-layer below-sync|below-async`): those keep the waits out for good.
+  - `GroupGate` counts a game frame's presents only while they come from the thread of the Reflex sleep that
+    started it: a present from another thread ends the wait for that game frame (the next sleep arms it again).
+    It stops waiting when a game frame brings more presents than S and waits again after 2 game frames with
+    exactly S.
+- Not handled: multipliers that are not whole numbers or change from frame to frame (adaptive frame generation).
+  The count does not settle; the cap is the Reflex interval at the multiplier set by hand, or the plain cap. Nor a
+  game that calls the Reflex sleep more than once per game frame: it shows a fraction of its S.
+- A program that presents S >= 2 times per Reflex sleep from another thread without generating frames is treated
+  like a generator (Reflex interval at cap / S, or not applied with the reason). `--fg off` gives it the plain cap.
+- All of these numbers are design choices, not measurements. What is measured (docs/FINDINGS.md 6, with
+  `vk_truth --framegen`, not a real frame-generation game; mailbox on a composited 120 Hz fixed-refresh window):
+  rate, the spacing of a game frame's presents, their order (as recorded and, where every present has a screen
+  time, on screen), and the real frames' latency up to the driver and to the screen, each within the bounds named
+  there of the same app capping itself. No live test covers the "Multi" layout (bunches from another thread), a
+  presenter thread at 3x or more, FIFO, VRR or a GPU-bound game.
+- Nothing is counted in a process where no cap was ever set, and without Reflex sleeps there is nothing to count
+  from: `--fg-layer above|below-sync|below-async` says the layout by hand (`below-sync` still needs the Reflex
+  sleeps, to tell a game frame's last present). `--fg off` (multiplier 1) is the cap as without any of this,
+  whatever layout is stored and whatever is counted. `NVPRESENT_ENABLE_SMOOTH_MOTION=1` (with NVIDIA's layer not
+  listed before this one in `VK_INSTANCE_LAYERS`) is taken as the layout "above" where nothing else tells the
+  layout (no Reflex sleeps, no generator counted) and shown as a hint; the multiplier still has to be set. So a
+  game without Reflex needs `--fg N --fg-layer above` for lsfg-vk, and for Smooth Motion when that switch is not
+  seen; with `--fg N` alone the cap is then not applied (where the generator sits is not known).
+- A change of N re-anchors the limiter and restarts the hold's 32-present window. When the Reflex interval is asked
+  for but the driver refuses it and no present-side wait is allowed, the cap is reported as not applied.
+- Status: one 64-bit word in the segment header (`SegmentHeader::fgStatus`: layout, S seen, N used, source, reason),
+  written with the cap status. `presentmon cap`, `presentmon list`, the overlay's Cap line and the GUI show it when
+  frame generation plays a part. Switched off by hand (`--fg off`) only a contradiction is shown (a generator
+  counted all the same; the cap is the plain cap then, by the Reflex interval, a hold or a wait in every present as
+  without frame generation, and never "not applied"), and `presentmon
+  list`, whose cap text names a multiplier set by hand, adds only what the layer counted ("fg 3x, 2x seen") and
+  nothing with the cap off. Smooth Motion with no multiplier set shows as "fg: set multiplier" in the short form:
+  the cap counts game frames until one is set.
 
 **Auto** (`CapRuntime`): floor(hz - hz^2/3600) (224 at 240 Hz, 223 at 239.99, 138 at 144; a community estimate of
 NVIDIA's Reflex + G-SYNC cap, no NVIDIA source) for the game's own output while its CRTC has `VRR_ENABLED` = 1
@@ -474,7 +622,9 @@ Limitation: without a refresh cycle from the driver (no present timing, e.g. Xwa
 one with VRR on (by swapchain size, orientation, refresh); with VRR on another output (KWin "Always", or another
 fullscreen app) Auto then uses that output's rate.
 
-**Control**: `PRESENTMON_FPS_CAP=<fps>|auto|off`, `PRESENTMON_CAP_PLACEMENT=late|early`, `PRESENTMON_CAP_REFLEX=0`
+**Control**: `PRESENTMON_FPS_CAP=<fps>|auto|off`, `PRESENTMON_CAP_PLACEMENT=async|back|front|predictive` (also
+`late|early`), `PRESENTMON_CAP_REFLEX=0`, `PRESENTMON_CAP_COMPOSITOR_GAP_US=<us>` (experimental, 0-3000),
+`PRESENTMON_CAP_FG=auto|off|1..6`, `PRESENTMON_CAP_FG_LAYOUT=auto|above|below-sync|below-async`
 seed the segment's 64-byte `CapControl` block; `presentmon cap` and the GUI rewrite it live. Its settings half is a
 seqlock (generation odd while a reader writes; concurrent writers take turns; a writer that died is overridden after
 50 ms); the layer reads it with one atomic load per present and validates 1-10000 fps. The status half (method,
@@ -494,7 +644,27 @@ start, after any wait of its own, to first pixel; medians):
 | VRR 239.99 Hz fullscreen FIFO, 223 fps | 1.6 ms | 1.6 ms (auto, late) | 1.6 ms | - |
 
 - Early placement adds about a frame everywhere (native 17.8-18.1 ms, DXVK 28 ms; MangoHud's early: 18.9-21, 28.4).
-- Rate on the app's clock: the layer 0.000 to -0.05 %, MangoHud -0.003 to -0.007 %, NVIDIA's Reflex interval -0.5 %.
+- Sync modes with uneven CPU work (`--jitter-ms 4`: 1-5 ms per frame, 100 fps; `test_native_edges`, median of 3
+  runs of 12 s; `test_dxvk_edges`, 14 s, V-Sync off; "steady" = after predictive has converged). Lows from the
+  records' present intervals (`MsBetweenPresents`), as the overlay and the GUI compute them:
+
+  | Case | Mode | avg fps | 1 % low | 0.1 % low | frame start to present | frame start to first pixel |
+  |---|---|---|---|---|---|---|
+  | Native, window | async (late) | 100.0 | 73.0 | 71.6 | 3.1 ms | 10.6 ms |
+  | | front edge (early) | 100.0 | 99.8 | 99.6 | 10.0 ms | 17.1 ms |
+  | | predictive | 100.0 | 99.9 | 99.7 | 6.0 ms | 13.1 ms |
+  | DXVK 3.1.1 | async (frame-thread hold) | 100.0 | 72.6 | 71.6 | - | 10.1 ms |
+  | | front edge (submit thread) | 100.0 | 99.99 | 99.95 | ~20 ms | 26.9 ms |
+  | | predictive (hold + submit), steady | 100.0 | 99.93 | 99.59 | ~5.5 ms | 11.8 ms |
+
+  Predictive's whole DXVK run includes its one queue drain: 1 % / 0.1 % lows 95.2 / 79.9. With steady work (1 ms)
+  predictive presents frames 1.4-2.1 ms after they start (async 1.0, front edge 11.1) at 90 fps.
+- Async against back edge sync (`test_native_hitches`: a 15 ms frame every 50 frames, 100 fps): without hitches they
+  are the same (90 fps: 8.5 / 8.6 ms to first pixel). Around a hitch, async's frame step is 15.1 ms and the frame
+  starts' phase on the clock moves (6.3 ms over the run); back edge's step is 20.0 ms (the next tick) and the phase
+  stays within 0.07 ms.
+- Rate on the app's clock: the layer 0.000 to -0.05 %, MangoHud -0.003 to -0.007 %, NVIDIA's Reflex interval
+  -0.5 % at 100 fps (a constant 0.05 ms per frame: -0.3 % at 60 fps).
 - Frame-time jitter (sd of the app's present intervals): the layer 0.011-0.028 ms, MangoHud 0.026-0.031 ms, the
   app's own cap 0.011-0.017 ms; on screen, run-to-run noise (0.14-0.69 ms under VRR) is larger than any difference.
 - CPU per frame (vk_truth, 1 ms of its own work): uncapped 1.05 ms, layer 1.41-1.46, MangoHud 1.57-1.63, the app's

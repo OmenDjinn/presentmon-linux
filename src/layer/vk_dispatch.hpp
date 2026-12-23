@@ -62,6 +62,7 @@ struct InstanceDispatch
 	X(GetCalibratedTimestampsKHR) \
 	X(SetLatencySleepModeNV) \
 	X(LatencySleepNV) \
+	X(SetLatencyMarkerNV) \
 	X(WaitForPresentKHR) \
 	X(WaitForPresent2KHR)
 

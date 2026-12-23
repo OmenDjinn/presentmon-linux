@@ -54,13 +54,17 @@ public:
 		CapAvailableRole,     // bool: the process's layer implements frame caps
 		CapModeRole,          // int: pml::CapMode (0 off, 1 fixed, 2 auto)
 		CapFpsRole,           // double: the fixed cap, or Auto's upper bound (0 = none)
-		CapPlacementRole,     // int: pml::CapPlacement (0 late, 1 early)
+		CapPlacementRole,     // int: pml::CapPlacement (0 async, 1 front edge, 2 predictive, 3 back edge)
 		CapReflexRole,        // bool: the game's Reflex interval may be used
 		CapEffectiveRole,     // double: cap in force (0 = none), from the layer
 		CapMethodRole,        // int: pml::CapMethod in force
 		CapWaitMsRole,        // double: mean limiter wait per frame
 		CapVrrRole,           // int: Auto: 0 unknown, 1 VRR on, 2 VRR off
 		CapRefreshRole,       // double: Auto: refresh of the VRR output (Hz, 0 = unknown)
+		CapFgRole,            // int: CapControl::fgMultiplier (0 automatic, 1..6 set: presented frames per rendered frame)
+		CapFgLayoutRole,      // int: pml::CapFgLayout (0 auto, 1 above, 2 below sync, 3 below async)
+		CapFgStatusRole,      // QString: what the layer found out about frame generation ("" = no state)
+		CapFgNotAppliedRole,  // bool: the cap is not in force because of frame generation (capFgStatus says why)
 	};
 	Q_ENUM(Role)
 
@@ -86,8 +90,9 @@ public:
 	Q_INVOKABLE bool setOverlayScale(int pid, double scale);   // 0 = automatic, else 0.5 .. 4
 	Q_INVOKABLE bool setOverlayPanels(int pid, int panels);    // pml::OverlayPanel bits, 0 = default
 	// Frame cap (the same IPC as `presentmon cap`): mode pml::CapMode, fps (Fixed; Auto's upper bound, 0 = none),
-	// placement pml::CapPlacement, reflex = may use the game's Reflex interval.
-	Q_INVOKABLE bool setCap(int pid, int mode, double fps, int placement, bool reflex);
+	// placement pml::CapPlacement, reflex = may use the game's Reflex interval, fg = presented frames per rendered
+	// frame (0 automatic, 1..pml::kCapMaxFgMultiplier), fgLayout pml::CapFgLayout. Out of range fg/fgLayout = 0.
+	Q_INVOKABLE bool setCap(int pid, int mode, double fps, int placement, bool reflex, int fg, int fgLayout);
 
 	// The process with the highest present rate that is not idle (target of the record hotkey), 0 if none.
 	Q_INVOKABLE int busiestPid() const;

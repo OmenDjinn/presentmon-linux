@@ -295,7 +295,10 @@ usage: presentmon [capture] [options]       capture frame metrics from layer-ena
                                                   [--position top-left|top-right|bottom-left|bottom-right]
                                                   [--scale F|auto]
        presentmon cap <fps>|auto|off|status [--process_name N] [--process_id P]
-                                            [--placement late|early] [--max F] [--reflex|--no-reflex]
+                                            [--placement async|back|front|predictive] [--max F]
+                                            [--reflex|--no-reflex] [--compositor-gap US]
+                                            [--fg auto|off|1..6]
+                                            [--fg-layer auto|above|below-sync|below-async]
 
 Capture Target Options:
   --process_name name   Only record processes with the specified exe name. Can be repeated.

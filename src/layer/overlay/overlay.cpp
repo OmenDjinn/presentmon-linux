@@ -31,6 +31,7 @@
 #include "../present_chain.hpp"
 
 #include <pml/clock.hpp>
+#include <pml/fg_status.hpp>
 #include <pml/metrics/adapter.hpp>
 
 #include <imgui.h>
@@ -902,6 +903,8 @@ void describeCap(const OvSwapchain &s, UiParams *up)
 	if (c.mode == uint32_t(pml::CapMode::Off))
 		return;
 	up->capShown = true;
+	// Frame generation, short: ", fg 2x", ", fg: cap not applied" (empty without frame generation).
+	const std::string fg = pml::describeFgShort(pml::decodeFgStatus(pml::readFgStatus(*s.sc->segment)));
 	char buf[64];
 	if (c.effectiveMilli)
 	{
@@ -917,23 +920,36 @@ void describeCap(const OvSwapchain &s, UiParams *up)
 		case pml::CapMethod::PresentLate:
 		case pml::CapMethod::PresentEarly:
 		case pml::CapMethod::FrameThread:
-			std::snprintf(buf, sizeof(buf), "wait %.2f ms%s", double(c.meanWaitUs) / 1000.0,
-			              c.method == uint32_t(pml::CapMethod::PresentEarly) ? " (early)"
-			              : c.method == uint32_t(pml::CapMethod::FrameThread) ? " (frame thread)"
-			                                                                 : "");
+		case pml::CapMethod::Predictive:
+		case pml::CapMethod::PredictiveFrameThread:
+		{
+			const bool back = c.placement == uint32_t(pml::CapPlacement::Back);
+			const char *sync = c.method == uint32_t(pml::CapMethod::PresentEarly)            ? "front edge"
+			                   : c.method == uint32_t(pml::CapMethod::FrameThread)
+			                       ? (back ? "back edge, frame thread" : "async, frame thread")
+			                   : c.method == uint32_t(pml::CapMethod::Predictive)            ? "predictive"
+			                   : c.method == uint32_t(pml::CapMethod::PredictiveFrameThread) ? "predictive, frame thread"
+			                   : back                                                        ? "back edge"
+			                                                                                 : "async";
+			std::snprintf(buf, sizeof(buf), "wait %.2f ms (%s)", double(c.meanWaitUs) / 1000.0, sync);
 			up->capDetail = buf;
 			break;
+		}
 		default:
 			up->capDetail.clear();
 			break;
 		}
 		if (c.mode == uint32_t(pml::CapMode::Auto))
 			up->capDetail += up->capDetail.empty() ? "auto" : ", auto";
+		up->capDetail += up->capDetail.empty() && !fg.empty() ? fg.substr(2) : fg;
 	}
 	else
 	{
 		up->capValue = c.mode == uint32_t(pml::CapMode::Auto) ? "auto" : "-";
 		up->capDetail = c.mode == uint32_t(pml::CapMode::Auto) ? (c.vrr == 2 ? "VRR off: no cap" : "VRR unknown") : "";
+		// A cap is set and VRR allows it, and nothing is in force: frame generation left no place to wait at.
+		if (!fg.empty() && (c.mode != uint32_t(pml::CapMode::Auto) || c.vrr == 1))
+			up->capDetail = fg.substr(2);
 	}
 }
 

@@ -70,15 +70,45 @@ when nothing matched.
 
 ## cap
 
-    presentmon cap <fps>|auto|off|status [--process_name N] [--process_id P] [--placement late|early]
-                   [--max F] [--reflex|--no-reflex]
+    presentmon cap <fps>|auto|off|status [--process_name N] [--process_id P] [--placement async|back|front|predictive]
+                   [--max F] [--reflex|--no-reflex] [--compositor-gap US] [--fg auto|off|1..6]
+                   [--fg-layer auto|above|below-sync|below-async]
 
 Writes the settings half of the `CapControl` area of every matching live segment (all of them without a filter),
 then waits up to 500 ms for the layer to apply it (it echoes the change's generation with its status on its next
 present) and prints the setting and what is in force (rate, method: Reflex interval, hold on the game's frame
-thread, present wait late/early; mean wait, p99 release lateness; for auto the VRR output's refresh). A game that
+thread, wait after the present, front edge or predictive edge sync; mean wait, p99 release lateness; for auto the VRR output's refresh). A game that
 does not present in that time prints `not applied yet`. `--max` bounds `auto`; placement and Reflex are kept by a
-later change of the rate. `status` only reads. Exit code 1 when nothing matched or on a bad value (1-10000 fps).
+later change of the rate. `status` only reads.
+
+The cap is the presented (output) frame rate. With frame generation the game renders at cap / multiplier.
+`--fg` sets the multiplier (presented frames per rendered frame: `off` = 1, `1`..`6`, `2x` works too); `auto`
+(default) lets the layer count it from the game's Reflex calls. `--fg-layer` says where this layer sits relative
+to the frame generator; `auto` (default) detects it:
+
+* `above`: the layer comes before the generator (NVIDIA Smooth Motion, lsfg-vk loaded after it); it sees one
+  present per game frame. Needed in a game without Reflex, unless the layer sees Smooth Motion's own switch
+  (`NVPRESENT_ENABLE_SMOOTH_MOTION=1`, NVIDIA's layer not listed before this one).
+* `below-sync`: the layer comes after a generator that presents its frames back to back on the game's thread.
+  It needs the game's Reflex calls (they mark a game frame's start); without them the cap is not applied.
+* `below-async`: the layer comes after a generator that presents from its own thread (as FSR 3's frame interpolation
+  swapchain does).
+
+An option that is not given keeps the stored value, `off` included. `--fg off` switches the whole handling off,
+whatever `--fg-layer` is stored. The setting text shows `fg` only when it is not `auto`. When frame generation plays
+a part (a multiplier above 1 in use, a layout set by hand, a count that is still open or contradicts the setting, no
+cap applied), a `frame generation:` line follows the status line (read after the wait for the layer, which writes it
+just before it acknowledges the change), and a `cap not applied:` line when the layer found no place to wait that
+would not add latency or disturb the order of the generated frames: use the game's own limiter at cap / multiplier
+then. The line ends with "the driver spaces the presented frames, Reflex interval at the cap itself" where the
+driver applies the Reflex interval to presented frames (DLSS frame generation): the game still renders at
+cap / multiplier. Neither line is printed when none of these applies, with the cap off, or before the layer has acknowledged the
+change. With `--fg off` only what contradicts it is reported (a generator counted all the same); the cap is always
+applied then. While the layer is still counting (`--fg auto`), the game is paced at the cap itself. `presentmon
+list` appends the short form to the cap text (nothing with the cap off); after a multiplier set by hand, which that
+text names, only what the layer counted (`fg 3x, 2x seen`). With NVIDIA Smooth Motion on and no multiplier set, the
+short form is `fg: set multiplier`: its multiplier cannot be read, so the cap counts game frames until `--fg N` (or
+`--fg off`) is given. Exit code 1 when nothing matched or on a bad value (1-10000 fps, `--fg` 1..6, `--fg-layer`).
 Design: `docs/ARCHITECTURE.md` 3.4.2.
 
 ## Tests

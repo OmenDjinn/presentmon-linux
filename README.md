@@ -166,8 +166,9 @@ global shortcuts and keeps settings out of `~/.config`; `PML_GUI_APP_ID` sets th
     presentmon list [--process_name N] [--process_id P]
     presentmon overlay show|hide|toggle|status [--process_name N] [--process_id P]
                        [--position top-left|top-right|bottom-left|bottom-right] [--scale F|auto]
-    presentmon cap <fps>|auto|off|status [--process_name N] [--process_id P] [--placement late|early]
-                   [--max F] [--reflex|--no-reflex]          (see "Frame cap" below)
+    presentmon cap <fps>|auto|off|status [--process_name N] [--process_id P] [--placement async|back|front|predictive]
+                   [--max F] [--reflex|--no-reflex] [--compositor-gap US] [--fg auto|off|1..6]
+                   [--fg-layer auto|above|below-sync|below-async]          (see "Frame cap" below)
 
 Full flag table: `src/collector/README.md`. Windows-only flags (ETW, hotkeys) are rejected with a message. In v2
 mode the last displayed frame is not written (as in PresentMon). `Application` is the process name (the exe name
@@ -223,12 +224,17 @@ A frame rate limiter inside the layer (design and measurements: `docs/ARCHITECTU
 | Variable | Meaning |
 |---|---|
 | `PRESENTMON_FPS_CAP=<fps>` / `auto` / `off` | cap at that rate (1-10000, e.g. `141` or `59.94`); `auto`: just under the VRR maximum of the output with VRR on (223 at 239.99 Hz), nothing while VRR is off |
-| `PRESENTMON_CAP_PLACEMENT=late` / `early` | `late` (default): lowest latency (through the game's Reflex when it has it); `early`: waits before the present, most even spacing, about a frame more latency, never through Reflex |
+| `PRESENTMON_CAP_PLACEMENT=async` / `back` / `front` / `predictive` | RivaTuner's sync modes. `async` (default, as in RTSS; also `late`): lowest latency (through the game's Reflex when it has it), but uneven CPU work per frame shows in the frame times; after a hitch the cadence carries on from the late frame. `back` (back edge sync): the same on a fixed clock, so after a hitch the next frame waits for the clock's next tick (frames keep one phase, up to a frame more after each hitch). `front` (front edge sync; also `early`): waits before the present, flat frame times (1% / 0.1% lows at the average), about a frame more latency. `predictive`: front edge sync whose frames start just in time, as flat with latency close to `async` when the game's work per frame is steady. `front` and `predictive` never go through Reflex (but for a Reflex game's first 16 frames), and need one present per game frame: where a frame generator above the layer presents several, `async` is used and `presentmon cap status` says so |
 | `PRESENTMON_CAP_REFLEX=0` | never use the game's Reflex (NV_low_latency2) interval |
+| `PRESENTMON_CAP_COMPOSITOR_GAP_US=<us>` | experimental, 0-3000 (0 = off): after each capped present, hold the game's next GPU work this long so the compositor gets the GPU first (steadier screen times under VRR). Off where a frame generator presents several frames per game frame |
+| `PRESENTMON_CAP_FG=auto` / `off` / `1`..`6` | frame generation multiplier (presented frames per game frame). `auto` (default): counted from the game's Reflex calls; `off` or `1`: cap as if there were none |
+| `PRESENTMON_CAP_FG_LAYOUT=auto` / `above` / `below-sync` / `below-async` | where this layer sits relative to the frame generator, when it cannot tell (see below) |
 
 Live, from another terminal (or the GUI's Live page, "Frame cap"):
 
-    presentmon cap 141 [--process_name N] [--process_id P] [--placement late|early] [--no-reflex|--reflex]
+    presentmon cap 141 [--process_name N] [--process_id P] [--placement async|back|front|predictive] [--no-reflex|--reflex]
+                       [--compositor-gap US]
+    presentmon cap 141 --fg 2 [--fg-layer above|below-sync|below-async]
     presentmon cap auto [--max 200]
     presentmon cap off
     presentmon cap status
@@ -240,3 +246,37 @@ DXVK games with V-Sync off (about 10 ms against MangoHud's 18-21) and vkd3d-prot
 against 28-29);
 in DXVK games with V-Sync on the game's own limiter or `DXVK_FRAME_RATE` is a frame faster than both. The overlay's
 "Cap" line and `presentmon cap status` show the rate and method in force.
+
+**Frame generation.** The cap is the presented rate: with a 2x generator, `presentmon cap 141` paces the game at
+70.5 fps and 141 frames reach the screen. Once the layer knows how the game presents, it does not wait where it
+would hold a generated frame or sit between the presents of one game frame (that adds latency and breaks the
+generator's pacing); it paces game frames only. With DLSS frame generation the driver spaces the presented frames
+by the Reflex interval itself; the layer notices and sets that interval to the cap (the status then says "the
+driver spaces the presented frames"). Before that (the first game frames after a generator is switched on
+in a running game) a wait can still land there: docs/ARCHITECTURE.md, "Frame generation".
+
+| Frame generator | What to set | Where the cap waits |
+|---|---|---|
+| NVIDIA Smooth Motion, lsfg-vk loaded after this layer (the layer sees one present per game frame) | `--fg 2` (the multiplier is invisible to the layer). In a game without Reflex `--fg-layer above` too, unless the layer sees Smooth Motion's own switch (`NVPRESENT_ENABLE_SMOOTH_MOTION=1`, NVIDIA's layer not listed before this one) | as without frame generation, at cap / multiplier |
+| Generated frames presented by the game's own thread, game uses Reflex | nothing: counted from the game's Reflex calls | the game's Reflex interval; else after the last present of each game frame |
+| A generator that presents from a thread of its own, evenly spaced or in bunches (as FSR 3's frame interpolation swapchain does), game uses Reflex | nothing | the game's Reflex interval only |
+| The same without Reflex, known by its thread's name (`AMD FSR Present...`) or set with `--fg-layer below-async` | - | nowhere: `presentmon cap status` says `cap not applied` and why. Use the game's own limiter at cap / multiplier |
+
+A generator the layer sees but cannot recognise (a game without Reflex whose generator presents on the game's
+thread, or from a thread with another name): with no multiplier set the cap waits in every present, as a limiter
+that knows nothing of frame generation does. With `--fg N` the cap is not applied instead and the status says
+why; use the game's own limiter at cap / multiplier.
+
+`--fg off` caps as if there were no frame generation. Counting takes 48 to 64 game frames (again after generation
+is switched on or off in the game). Until then nothing waits in a present of a game that calls Reflex: the cap is
+the game's Reflex interval at the cap itself, so up to multiplier x cap frames are presented, and with
+`--no-reflex` the game is not capped for those frames (a game without frame generation: its first 16 frames).
+`--fg 2` avoids the first; with the layout set as well (`--fg-layer`) the cap waits from the first frame.
+
+The frame generation paths are covered by unit tests and measured with a simulated generator in `vk_truth`
+(mailbox, composited window on a 120 Hz fixed-refresh screen, no GPU load) against the same app capping itself:
+the game frame interval is 0.05 ms longer through Reflex (NVIDIA's constant) and equal otherwise, the spacing of a
+game frame's presents and the time from a frame's start to the driver stay within 0.04 ms, the order of the
+presents as the layer records them is unchanged, and the median time to the screen is at most 0.25 ms above and
+up to 0.6 ms below the app's own cap, less than runs differ (docs/FINDINGS.md, 6). They have not been measured on a real frame-generation game, with V-Sync (FIFO) or on a
+VRR screen yet.

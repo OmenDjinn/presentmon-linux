@@ -10,6 +10,7 @@ find_package(Threads REQUIRED)
 add_library(pml_layer_core STATIC
 	timing_broker.cpp
 	frame_limiter.cpp
+	fg_detect.cpp
 	frame_cap.cpp
 	gpu_intervals.cpp
 	present_chain.cpp
@@ -86,7 +87,7 @@ if(PML_BUILD_TESTS)
 		set_target_properties(pml_timing_probe PROPERTIES OUTPUT_NAME timing_probe)
 	endif()
 
-	add_executable(pml_layer_tests tests/broker_tests.cpp tests/cap_tests.cpp tests/chain_tests.cpp tests/gpu_tests.cpp tests/limiter_tests.cpp tests/process_tests.cpp)
+	add_executable(pml_layer_tests tests/broker_tests.cpp tests/cap_tests.cpp tests/chain_tests.cpp tests/fg_tests.cpp tests/gpu_tests.cpp tests/limiter_tests.cpp tests/process_tests.cpp)
 	target_link_libraries(pml_layer_tests PRIVATE pml_layer_core GTest::gtest_main)
 	target_compile_options(pml_layer_tests PRIVATE ${PML_WARNINGS})
 	add_test(NAME pml_layer_tests COMMAND pml_layer_tests)

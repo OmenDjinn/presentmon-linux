@@ -260,6 +260,9 @@ std::unique_ptr<Segment> Segment::create(const std::string &name, const ProcessI
 		h.cap.fpsMilli = initialCap->fpsMilli;
 		h.cap.placement = initialCap->placement;
 		h.cap.flags = initialCap->flags;
+		h.cap.fgMultiplier = initialCap->fgMultiplier;
+		h.cap.fgLayout = initialCap->fgLayout;
+		h.cap.compositorGapUs = initialCap->compositorGapUs;
 	}
 	h.cap.generation = 2;   // even: no write in progress (seqlock)
 	h.cap.available = 1;
@@ -597,6 +600,9 @@ void loadCapSettings(const CapControl &c, CapControl *out)
 	out->fpsMilli = atomicLoad(c.fpsMilli, std::memory_order_relaxed);
 	out->placement = atomicLoad(c.placement, std::memory_order_relaxed);
 	out->flags = atomicLoad(c.flags, std::memory_order_relaxed);
+	out->fgMultiplier = atomicLoad(c.fgMultiplier, std::memory_order_relaxed);
+	out->fgLayout = atomicLoad(c.fgLayout, std::memory_order_relaxed);
+	out->compositorGapUs = atomicLoad(c.compositorGapUs, std::memory_order_relaxed);
 }
 
 } // namespace
@@ -687,6 +693,9 @@ uint32_t writeCapControl(Segment &segment, const CapControl &control)
 	atomicStore(c.fpsMilli, control.fpsMilli, std::memory_order_relaxed);
 	atomicStore(c.placement, control.placement, std::memory_order_relaxed);
 	atomicStore(c.flags, control.flags, std::memory_order_relaxed);
+	atomicStore(c.fgMultiplier, control.fgMultiplier, std::memory_order_relaxed);
+	atomicStore(c.fgLayout, control.fgLayout, std::memory_order_relaxed);
+	atomicStore(c.compositorGapUs, control.compositorGapUs, std::memory_order_relaxed);
 	gen.store(g + 2, std::memory_order_release);
 	return g + 2;
 }
@@ -704,6 +713,18 @@ void writeCapStatus(Segment &segment, const CapControl &status)
 	atomicStore(c.meanWaitUs, status.meanWaitUs, std::memory_order_relaxed);
 	atomicStore(c.lateP99Us, status.lateP99Us, std::memory_order_relaxed);
 	atomicStore(c.appliedGeneration, status.appliedGeneration, std::memory_order_release);
+}
+
+uint64_t readFgStatus(const Segment &segment)
+{
+	return atomicLoad(segment.header().fgStatus, std::memory_order_relaxed);
+}
+
+void writeFgStatus(Segment &segment, uint64_t status)
+{
+	if (segment.inherited())
+		return;
+	atomicStore(segment.header().fgStatus, status, std::memory_order_relaxed);
 }
 
 // ---- Discovery --------------------------------------------------------------------------

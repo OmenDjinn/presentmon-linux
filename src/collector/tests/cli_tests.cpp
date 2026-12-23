@@ -9,6 +9,7 @@
 #include "test_support.hpp"
 
 #include <pml/clock.hpp>
+#include <pml/fg_status.hpp>
 #include <pml/shm.hpp>
 
 #include <gtest/gtest.h>
@@ -676,14 +677,33 @@ TEST_F(CliTest, CapControlRoundTripThroughTheSegment)
 	EXPECT_EQ(c1.fpsMilli, 141000u);
 	EXPECT_EQ(c1.placement, uint32_t(pml::CapPlacement::Late));
 	EXPECT_GT(c1.generation, c0.generation);
-	EXPECT_NE(out.find("cap 141.000 fps, late"), std::string::npos) << out;
+	EXPECT_NE(out.find("cap 141.000 fps, async"), std::string::npos) << out;
 
 	out = run({ "59.94", "--placement", "early", "--no-reflex" });
 	c1 = pml::readCapControl(*seg);
 	EXPECT_EQ(c1.fpsMilli, 59940u);
 	EXPECT_EQ(c1.placement, uint32_t(pml::CapPlacement::Early));
 	EXPECT_TRUE(c1.flags & pml::kCapNoReflex);
-	EXPECT_NE(out.find("59.940 fps, early, no Reflex"), std::string::npos) << out;
+	EXPECT_NE(out.find("59.940 fps, front edge sync, no Reflex"), std::string::npos) << out;
+
+	// RivaTuner's names and predictive.
+	out = run({ "100", "--placement", "predictive" });
+	EXPECT_EQ(pml::readCapControl(*seg).placement, uint32_t(pml::CapPlacement::Predictive));
+	EXPECT_NE(out.find("100.000 fps, predictive edge sync"), std::string::npos) << out;
+	out = run({ "100", "--placement", "back" });
+	EXPECT_EQ(pml::readCapControl(*seg).placement, uint32_t(pml::CapPlacement::Back));
+	EXPECT_NE(out.find("100.000 fps, back edge sync"), std::string::npos) << out;
+	out = run({ "100", "--placement", "async" });
+	EXPECT_EQ(pml::readCapControl(*seg).placement, uint32_t(pml::CapPlacement::Late));
+	out = run({ "100", "--compositor-gap", "700" });
+	EXPECT_EQ(pml::readCapControl(*seg).compositorGapUs, 700u);
+	EXPECT_NE(out.find(", compositor gap 700 us"), std::string::npos) << out;
+	out = run({ "100" });
+	EXPECT_EQ(pml::readCapControl(*seg).compositorGapUs, 700u) << "kept by a later change of the rate";
+	out = run({ "100", "--compositor-gap", "0" });
+	EXPECT_EQ(pml::readCapControl(*seg).compositorGapUs, 0u);
+	out = run({ "59.94", "--placement", "Front" });
+	EXPECT_EQ(pml::readCapControl(*seg).placement, uint32_t(pml::CapPlacement::Early));
 
 	// Placement and Reflex are kept by a later change of the rate; --reflex allows it again.
 	out = run({ "auto", "--max", "200", "--reflex" });
@@ -692,7 +712,7 @@ TEST_F(CliTest, CapControlRoundTripThroughTheSegment)
 	EXPECT_EQ(c1.fpsMilli, 200000u);
 	EXPECT_EQ(c1.placement, uint32_t(pml::CapPlacement::Early));
 	EXPECT_FALSE(c1.flags & pml::kCapNoReflex);
-	EXPECT_NE(out.find("auto (VRR), at most 200.000 fps, early"), std::string::npos) << out;
+	EXPECT_NE(out.find("auto (VRR), at most 200.000 fps, front edge sync"), std::string::npos) << out;
 
 	// The status fields belong to the layer: the CLI prints them, never writes them.
 	pml::CapControl status = {};
@@ -705,7 +725,13 @@ TEST_F(CliTest, CapControlRoundTripThroughTheSegment)
 	status.vrr = 1;
 	pml::writeCapStatus(*seg, status);
 	out = run({ "status" });
-	EXPECT_NE(out.find("in force: 200.000 fps via present wait (early), mean wait 1.25 ms, release p99 9 us"),
+	EXPECT_NE(out.find("in force: 200.000 fps via front edge sync (wait before the present), mean wait 1.25 ms, "
+	                   "release p99 9 us"),
+	          std::string::npos) << out;
+	status.method = uint32_t(pml::CapMethod::PredictiveFrameThread);
+	pml::writeCapStatus(*seg, status);
+	out = run({ "status" });
+	EXPECT_NE(out.find("via predictive edge sync (frame start delayed on the game's frame-pacing thread), mean wait"),
 	          std::string::npos) << out;
 	EXPECT_NE(out.find("(VRR output 239.99 Hz)"), std::string::npos) << out;
 
@@ -720,6 +746,7 @@ TEST_F(CliTest, CapControlRoundTripThroughTheSegment)
 	int code = 0;
 	for (std::vector<std::string> bad : std::vector<std::vector<std::string>>{
 	         { "fast" }, { "0" }, { "20000" }, { "141", "--placement", "middle" }, { "141", "--max", "100" },
+	         { "141", "--compositor-gap", "5000" }, { "141", "--compositor-gap", "x" },
 	         { "status", "--no-reflex" }, { "auto", "--max", "0" }, { "141", "--explode" } })
 	{
 		out = run(bad, &code);
@@ -733,6 +760,236 @@ TEST_F(CliTest, CapControlRoundTripThroughTheSegment)
 	ASSERT_TRUE(spawn(none, kCli, { "cap", "100", "--process_name", "definitely_not_running" }, dir_, "capnone"));
 	EXPECT_EQ(none.wait(10000), 1);
 	EXPECT_NE(none.err().find("no matching live"), std::string::npos) << none.err();
+}
+
+TEST_F(CliTest, CapFrameGenerationOptions)
+{
+	startProducer({ "--frames", "5", "--linger-ms", "15000" });
+	const std::string pid = std::to_string(producerPid());
+	std::string error;
+	auto seg = pml::Segment::open(pml::segmentNameForPid(producerPid()), &error);
+	ASSERT_TRUE(seg) << error;
+
+	auto run = [&](std::vector<std::string> args, int *code = nullptr, std::string *err = nullptr) {
+		static int n = 0;
+		Proc p;
+		args.push_back("--process_id");
+		args.push_back(pid);
+		std::vector<std::string> full = { "cap" };
+		full.insert(full.end(), args.begin(), args.end());
+		EXPECT_TRUE(spawn(p, kCli, full, dir_, "capfg" + std::to_string(n++)));
+		int c = p.wait(10000);
+		if (code)
+			*code = c;
+		if (err)
+			*err = p.err();
+		return p.out() + p.err();
+	};
+
+	// Nothing stored, nothing printed: the default setting text and no frame generation lines.
+	std::string out = run({ "141" });
+	pml::CapControl c = pml::readCapControl(*seg);
+	EXPECT_EQ(c.fgMultiplier, 0u);
+	EXPECT_EQ(c.fgLayout, 0u);
+	EXPECT_EQ(out.find(", fg"), std::string::npos) << out;
+	EXPECT_EQ(out.find("frame generation:"), std::string::npos) << out;
+	EXPECT_EQ(out.find("cap not applied:"), std::string::npos) << out;
+
+	// Values: 2x style, off = 1, auto = 0, every layout.
+	out = run({ "141", "--fg", "2x" });
+	c = pml::readCapControl(*seg);
+	EXPECT_EQ(c.fgMultiplier, 2u);
+	EXPECT_NE(out.find("cap 141.000 fps, async, fg 2x"), std::string::npos) << out;
+	out = run({ "141", "--fg", "6" });
+	EXPECT_EQ(pml::readCapControl(*seg).fgMultiplier, 6u);
+	out = run({ "141", "--fg", "off" });
+	EXPECT_EQ(pml::readCapControl(*seg).fgMultiplier, 1u);
+	EXPECT_NE(out.find(", fg off"), std::string::npos) << out;
+	out = run({ "141", "--fg", "auto" });
+	EXPECT_EQ(pml::readCapControl(*seg).fgMultiplier, 0u);
+	EXPECT_EQ(out.find(", fg"), std::string::npos) << out;
+	const char *layoutNames[] = { "auto", "above", "below-sync", "below-async" };
+	for (uint32_t i = 0; i <= pml::kCapMaxFgLayout; ++i)
+	{
+		out = run({ "141", "--fg-layer", layoutNames[i] });
+		EXPECT_EQ(pml::readCapControl(*seg).fgLayout, i) << layoutNames[i];
+		if (i)
+			EXPECT_NE(out.find(std::string(", fg layer ") + layoutNames[i]), std::string::npos) << out;
+		else
+			EXPECT_EQ(out.find("fg layer"), std::string::npos) << out;
+	}
+
+	// Options not given keep the stored values, also through a change of rate and through off.
+	run({ "141", "--fg", "3", "--fg-layer", "above" });
+	out = run({ "100" });
+	c = pml::readCapControl(*seg);
+	EXPECT_EQ(c.fpsMilli, 100000u);
+	EXPECT_EQ(c.fgMultiplier, 3u);
+	EXPECT_EQ(c.fgLayout, uint32_t(pml::CapFgLayout::Above));
+	EXPECT_NE(out.find("cap 100.000 fps, async, fg 3x, fg layer above"), std::string::npos) << out;
+	run({ "100", "--fg", "4" });
+	c = pml::readCapControl(*seg);
+	EXPECT_EQ(c.fgMultiplier, 4u);
+	EXPECT_EQ(c.fgLayout, uint32_t(pml::CapFgLayout::Above)) << "--fg alone keeps the layout";
+	run({ "100", "--fg-layer", "below-sync" });
+	c = pml::readCapControl(*seg);
+	EXPECT_EQ(c.fgMultiplier, 4u) << "--fg-layer alone keeps the multiplier";
+	EXPECT_EQ(c.fgLayout, uint32_t(pml::CapFgLayout::BelowSync));
+	run({ "off" });
+	c = pml::readCapControl(*seg);
+	EXPECT_EQ(c.mode, uint32_t(pml::CapMode::Off));
+	EXPECT_EQ(c.fgMultiplier, 4u);
+	EXPECT_EQ(c.fgLayout, uint32_t(pml::CapFgLayout::BelowSync));
+	out = run({ "status" });
+	EXPECT_EQ(pml::readCapControl(*seg).fgMultiplier, 4u);
+
+	// Bad values: exit 1 with exactly the message.
+	int code = 0;
+	std::string err;
+	for (const char *bad : { "0", "7", "x", "2y", "-1", "", "1.5", "10" })
+	{
+		run({ "141", "--fg", bad }, &code, &err);
+		EXPECT_EQ(code, 1) << bad;
+		EXPECT_EQ(err, "error: --fg takes auto, off or 1..6\n") << bad;
+	}
+	run({ "141", "--fg" }, &code, &err);
+	EXPECT_EQ(code, 1);
+	EXPECT_EQ(err, "error: --fg takes auto, off or 1..6\n");
+	for (const char *bad : { "sideways", "", "below", "0" })
+	{
+		run({ "141", "--fg-layer", bad }, &code, &err);
+		EXPECT_EQ(code, 1) << bad;
+		EXPECT_EQ(err, "error: --fg-layer takes auto, above, below-sync or below-async\n") << bad;
+	}
+	run({ "141", "--fg-layer" }, &code, &err);
+	EXPECT_EQ(code, 1);
+	EXPECT_EQ(err, "error: --fg-layer takes auto, above, below-sync or below-async\n");
+	run({ "status", "--fg", "2" }, &code);
+	EXPECT_EQ(code, 1);
+	EXPECT_EQ(pml::readCapControl(*seg).fgMultiplier, 4u) << "a bad command line writes nothing";
+
+	// The layer's status word, as the layer writes it (hand-made here).
+	auto status = [&](const pml::FgStatus &s) {
+		pml::writeFgStatus(*seg, pml::encodeFgStatus(s));
+		return run({ "status" });
+	};
+	pml::FgStatus s;
+	s.valid = true;
+	s.usedN = 2;
+	s.seenS = 2;
+	s.conf = pml::FgConf::High;
+	s.layout = pml::FgLayout::SyncBurst;
+	out = status(s);
+	EXPECT_NE(out.find("frame generation: " + pml::describeFgStatus(pml::decodeFgStatus(pml::encodeFgStatus(s)))),
+	          std::string::npos) << out;
+	EXPECT_NE(out.find("frame generation: detected 2x (Reflex calls), using 2x"), std::string::npos) << out;
+	EXPECT_EQ(out.find("cap not applied:"), std::string::npos) << out;
+
+	s = {};
+	s.valid = true;
+	s.usedN = 3;
+	s.seenS = 2;
+	s.explicitN = true;
+	s.mismatch = true;
+	s.layout = pml::FgLayout::SyncBurst;
+	out = status(s);
+	EXPECT_NE(out.find("frame generation: set 3x, 2x seen at the layer"), std::string::npos) << out;
+	EXPECT_EQ(out.find("cap not applied:"), std::string::npos) << out;
+
+	s = {};
+	s.valid = true;
+	s.notApplied = true;
+	s.why = pml::FgWhy::NoTicks;
+	out = status(s);
+	EXPECT_NE(out.find("frame generation: "), std::string::npos) << out;
+	EXPECT_NE(out.find("cap not applied: " + pml::fgNotAppliedReason(pml::decodeFgStatus(pml::encodeFgStatus(s)))),
+	          std::string::npos) << out;
+	EXPECT_NE(out.find("cannot be counted"), std::string::npos) << out;
+
+	// Word 0: no extra lines.
+	out = status({});
+	EXPECT_EQ(out.find("frame generation:"), std::string::npos) << out;
+	EXPECT_EQ(out.find("cap not applied:"), std::string::npos) << out;
+
+	// list shows the short form after the cap text, and names frame generation once.
+	int listRuns = 0;
+	const auto capLine = [&](const pml::FgStatus &st) {
+		pml::writeFgStatus(*seg, pml::encodeFgStatus(st));
+		Proc list;
+		EXPECT_TRUE(spawn(list, kCli, { "list", "--process_id", pid }, dir_, "capfglist" + std::to_string(listRuns++)));
+		EXPECT_EQ(list.wait(10000), 0);
+		const std::string all = list.out();
+		const size_t at = all.find("    cap: ");
+		EXPECT_NE(at, std::string::npos) << all;
+		return at == std::string::npos ? std::string() : all.substr(at, all.find('\n', at) - at);
+	};
+	const auto count = [](const std::string &text, const std::string &what) {
+		size_t n = 0;
+		for (size_t at = text.find(what); at != std::string::npos; at = text.find(what, at + 1))
+			n++;
+		return n;
+	};
+	// The multiplier is left to the layer: its count follows the cap text.
+	run({ "141", "--fg", "auto", "--fg-layer", "auto" });
+	s = {};
+	s.valid = true;
+	s.usedN = s.seenS = 2;
+	s.layout = pml::FgLayout::SyncBurst;
+	std::string line = capLine(s);
+	EXPECT_NE(line.find(", fg auto (2x)"), std::string::npos) << line;
+	EXPECT_EQ(count(line, "fg "), 1u) << line;
+	s.layout = pml::FgLayout::Settling;
+	line = capLine(s);
+	EXPECT_NE(line.find(", fg settling"), std::string::npos) << line;
+	// A multiplier set by hand is in the cap text already.
+	run({ "141", "--fg", "3" });
+	s = {};
+	s.valid = true;
+	s.usedN = 3;
+	s.seenS = 3;
+	s.explicitN = true;
+	s.layout = pml::FgLayout::SyncBurst;
+	line = capLine(s);
+	EXPECT_NE(line.find(", fg 3x"), std::string::npos) << line;
+	EXPECT_EQ(count(line, "fg "), 1u) << line;
+	s.seenS = 2;
+	s.mismatch = true;
+	line = capLine(s);
+	EXPECT_NE(line.find(", fg 3x"), std::string::npos) << line;
+	EXPECT_NE(line.find(", 2x seen"), std::string::npos) << line;
+	EXPECT_EQ(count(line, "fg "), 1u) << line;
+	run({ "141", "--fg", "off" });
+	s.usedN = 1;
+	line = capLine(s);
+	EXPECT_NE(line.find(", fg off"), std::string::npos) << line;
+	EXPECT_NE(line.find(", 2x seen"), std::string::npos) << line;
+	EXPECT_EQ(count(line, "fg "), 1u) << line;
+	// What the setting text does not say still comes in full.
+	s.notApplied = true;
+	s.why = pml::FgWhy::ReflexOff;
+	line = capLine(s);
+	EXPECT_NE(line.find(", fg: cap not applied"), std::string::npos) << line;
+	// The setting back on automatic while the layer's word still describes a multiplier set by hand (the layer has
+	// not presented since): the text before does not name it, so the short form does.
+	run({ "141", "--fg", "auto" });
+	s = {};
+	s.valid = true;
+	s.explicitN = true;
+	s.usedN = s.seenS = 3;
+	s.layout = pml::FgLayout::SyncBurst;
+	line = capLine(s);
+	EXPECT_NE(line.find(", fg 3x"), std::string::npos) << line;
+	EXPECT_EQ(count(line, "fg "), 1u) << line;
+	// Cap off: nothing about frame generation, whatever the layer's word still says and whatever multiplier is kept.
+	run({ "141", "--fg", "3" });
+	run({ "off" });
+	for (const bool notApplied : { false, true })
+	{
+		s.notApplied = notApplied;
+		line = capLine(s);
+		EXPECT_NE(line.find("cap: off"), std::string::npos) << line;
+		EXPECT_EQ(line.find("fg"), std::string::npos) << line;
+	}
 }
 
 // ---- review fixes ---------------------------------------------------------------------------------

@@ -37,9 +37,15 @@ struct CapDecision
 	uint32_t mode = 0;         // pml::CapMode
 	uint32_t placement = 0;    // pml::CapPlacement
 	bool allowReflex = true;   // not kCapNoReflex
+	uint32_t fgMultiplier = 0; // pml::CapControl::fgMultiplier: 0 automatic, 1..kCapMaxFgMultiplier set by the user
+	uint32_t fgLayout = 0;     // pml::CapFgLayout
 	AutoCapInfo autoInfo;      // Auto: what the outputs said
+	uint32_t compositorGapUs = 0;   // CapControl::compositorGapUs, bounded to kMaxCompositorGapUs
 	uint32_t generation = 0;   // the control block generation of these settings (the status acknowledges it)
 };
+
+// The compositor gap never holds submissions longer than this (CapControl::compositorGapUs).
+inline constexpr uint32_t kMaxCompositorGapUs = 3000;
 
 class CapRuntime
 {
@@ -55,10 +61,20 @@ public:
 	CapRuntime &operator=(const CapRuntime &) = delete;
 
 	// The initial control from the environment (also what applies while there is no segment):
-	//   PRESENTMON_FPS_CAP=<fps>|auto|off   PRESENTMON_CAP_PLACEMENT=late|early   PRESENTMON_CAP_REFLEX=0
+	//   PRESENTMON_FPS_CAP=<fps>|auto|off   PRESENTMON_CAP_PLACEMENT=async|back|front|predictive (late = async,
+	//   early = front)
+	//   PRESENTMON_CAP_REFLEX=0   PRESENTMON_CAP_COMPOSITOR_GAP_US=<us>
+	//   PRESENTMON_CAP_FG=auto|off|1..6 (frame generation: presented frames per rendered frame)
+	//   PRESENTMON_CAP_FG_LAYOUT=auto|above|below-sync|below-async (pml::CapFgLayout)
 	static pml::CapControl controlFromEnvironment();
+	// Parses a frame generation multiplier ("auto" = 0, "off" = 1, "1".."6", "2x"); false if it is not one.
+	static bool parseFgMultiplier(const char *text, uint32_t *multiplier);
+	// Parses a pml::CapFgLayout name; false if it is not one.
+	static bool parseFgLayout(const char *text, uint32_t *layout);
 	// Parses one PRESENTMON_FPS_CAP value into mode + fpsMilli; false if it is not one.
 	static bool parseCapValue(const char *text, uint32_t *mode, uint32_t *fpsMilli);
+	// Parses a placement name (any case) into a pml::CapPlacement; false if it is not one.
+	static bool parsePlacement(const char *text, uint32_t *placement);
 
 	// Per present. `segment` may be null. width/height and refreshDurationNs (the driver's refresh cycle for the
 	// swapchain's surface, 0 = unknown): the swapchain's, which find its output for Auto (pml::pickOutput).
@@ -67,9 +83,10 @@ public:
 	// True once any cap was ever in force: until then presents skip the cap code entirely.
 	bool everActive() const { return everActive_.load(std::memory_order_relaxed); }
 
-	// Status for readers: at most every 250 ms, at once after a settings change, or always with force.
+	// Status for readers: at most every 250 ms, at once after a settings change, or always with force. `fgStatus`:
+	// the frame generation state that goes with it (pml::encodeFgStatus, 0 = none).
 	void report(pml::Segment *segment, const CapDecision &decision, pml::CapMethod method, const LimiterStats *stats,
-	            uint64_t nowNs, bool force = false);
+	            uint64_t nowNs, bool force = false, uint64_t fgStatus = 0);
 	// A present that capped nothing: reports "no cap" only to acknowledge a settings change.
 	void reportIdle(pml::Segment *segment, uint64_t nowNs);
 
@@ -100,8 +117,10 @@ private:
 
 	std::mutex settingsMutex_;   // serializes reloading the settings from the segment
 	std::atomic<uint32_t> seenGeneration_{0};
-	// fpsMilli | mode << 32 | placement << 40 | flags << 48: one load gives one consistent setting.
+	// fpsMilli | mode << 32 | placement << 40 | flags << 48 | fgMultiplier << 56 | fgLayout << 60: one load gives
+	// one consistent setting.
 	std::atomic<uint64_t> settings_{0};
+	std::atomic<uint32_t> compositorGapUs_{0};   // stored before seenGeneration_, as settings_
 
 	std::mutex outputsMutex_;
 	std::vector<pml::DrmOutput> outputs_;

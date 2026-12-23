@@ -228,11 +228,12 @@ void setOverlayAvailable(Segment &segment, bool available);
 // progress, then best effort: never blocks), then the status (appliedGeneration first, acquire).
 CapControl readCapControl(const Segment &segment);
 
-// One attempt at the settings (generation, mode, fpsMilli, placement, flags): false when a write was in progress or
-// happened during the read. The layer calls this on its present path and retries on a later present.
+// One attempt at the settings (generation, mode, fpsMilli, placement, flags, fgMultiplier, fgLayout, compositorGapUs):
+// false when a write was in progress or happened during the read. The layer calls this on its present path and
+// retries on a later present.
 bool tryReadCapSettings(const Segment &segment, CapControl *out);
 
-// Readers (CLI, GUI): takes the seqlock (generation odd), stores mode, fpsMilli, placement and flags, releases it
+// Readers (CLI, GUI): takes the seqlock (generation odd), stores the settings (see above), releases it
 // (generation even, release). Concurrent writers take turns; one that died holding it is overridden after 50 ms.
 // Returns the new generation: the layer echoes it in appliedGeneration once its next present applied the settings.
 uint32_t writeCapControl(Segment &segment, const CapControl &control);
@@ -240,6 +241,11 @@ uint32_t writeCapControl(Segment &segment, const CapControl &control);
 // Layer only: stores the status half (available, method, effectiveMilli, refreshMilli, vrr, meanWaitUs, lateP99Us),
 // then appliedGeneration (release).
 void writeCapStatus(Segment &segment, const CapControl &status);
+
+// The cap's frame generation state (SegmentHeader::fgStatus, decoded by pml::decodeFgStatus). One word, so a reader
+// always sees one consistent state. Only the layer writes it (a no-op on an inherited segment).
+uint64_t readFgStatus(const Segment &segment);
+void writeFgStatus(Segment &segment, uint64_t status);
 
 // ---- Discovery --------------------------------------------------------------------------
 

@@ -147,8 +147,9 @@ Latency at 100 fps, from the game's frame start to the first pixel (medians of 2
 - **Judge a hold by the average present interval over 32 presents, skipping the first window.** Frames queued
   before the switch drain in the first window: it read 9.2 ms for a 10 ms cap.
 - **Reflex (NV_low_latency2) on NVIDIA 615:**
-  - The driver enforces `minimumIntervalUs` even with `lowLatencyMode` false, about 0.5 % long (10.055 ms for
-    10000 us, so a 100 fps cap gives 99.5 fps).
+  - The driver enforces `minimumIntervalUs` even with `lowLatencyMode` false, a constant 0.05 ms long, not a
+    percentage: 10.055 ms for 10000 us (615); 8.385, 16.718 and 18.302 ms for 8334, 16667 and 18251 us
+    (620.85.02). A 100 fps cap gives 99.5 fps, a 60 fps cap 59.8.
   - To cap through it, raise the game's own interval to `max(game, ceil(1e6 / cap))`, so a game's lower cap stays.
   - vk.xml marks no external synchronization on these commands, so another thread may change the sleep mode.
   - For a native Vulkan game a present-side wait already equals a game-thread wait, so Reflex gains nothing there.
@@ -158,11 +159,179 @@ Latency at 100 fps, from the game's frame start to the first pixel (medians of 2
   the animation error averaged 3.6 ms. An early present-side wait (`--placement early --no-reflex`) put presents on
   an even grid. Jumps fell to 16-30 %, animation error to 0.9-1.4 ms, and pacing went from 67 to 89-95, at the cost
   of about a frame of latency. For games with uneven CPU work per frame, pace the presents, not only the starts.
-  presentmon-linux now uses the Reflex interval only with late placement; early always waits at the present.
+  presentmon-linux now uses the Reflex interval only with async and back edge placement; front edge and predictive
+  wait at the present (but for a Reflex game's first 16 frames, below: frame generation).
+- **RivaTuner's modes are our placements.** Unwinder: async and back edge sync apply the delay right after
+  Present() and flatten frame start to frame start; front edge sync applies it right before Present() and flattens
+  present to present. Async and back edge differ only after a stutter: async lets timings drift (the cadence carries
+  on from the late frame), back edge stays on a clock ticking every frame interval. Our late placement, which
+  re-anchors after a frame later than min(500 us, T/8), is RTSS's async (its default too), not back edge sync;
+  `back` adds the clock (`setClockSync`). Measured: a 15 ms hitch is a 15.1 ms frame step with async, 20.0 ms with
+  back edge (the next tick), whose frame starts keep their phase within 0.07 ms. Front edge sync is our early
+  placement. For PresentMon on Windows RTSS's front edge wait
+  comes before Present(); ours sat inside the app's call, so `MsBetweenPresents`, and the 1 % / 0.1 % lows from it,
+  showed the app's CPU-time jitter however even the presents were (uneven work 1-5 ms at 100 fps: 1 % low 73 fps
+  either way). The records' present now starts after a front edge wait: front edge then reads 99.8 / 99.6 fps.
+- **Predictive edge sync** (front edge, plus the next frame released just in time; `EdgePredictor`) keeps front edge's
+  lows with most of async's latency: native 13.1 ms to first pixel (front 17.1, async 10.6), DXVK 11.8 ms (front
+  26.9, async 10.1). What it learned on the way:
+  - Measure slack at the present, not the frame's work: the frame a release starts is presented one slot later in a
+    native game but two under DXVK (pairing a release with the next present gave no samples at all there).
+  - Work measured while a thread never sleeps runs faster than right after a long delay: a full step from 10 ms of
+    slack made the next frame 0.6 ms late. Half steps and a 500 us margin.
+  - A lower lead starts the game's next frame later and lengthens its own frame step once (its simulation time):
+    4.6 ms unslewed. Slew down by at most T/64 per frame.
+  - Under DXVK the slack reads ~T - 0.2 ms while a frame waits in its queue ahead of the submit thread (that thread
+    presents right after its previous present), whatever the hold does; it follows the release only below a lead of
+    0. Draining that queued frame costs one late frame (the game thread waits one extra slot, two presents 12.5 ms
+    apart) once. A queued frame of latency goes only with a slot without a new frame.
+- **Frame generation: pace game frames, never presents that carry generated ones.** A wait in a
+  `vkQueuePresentKHR` at or after the generator delays real and generated frames together (latency) and, between
+  the presents of one game frame, replaces the generator's spacing with the limiter's. The cap is therefore the
+  presented rate and the wait paces game frames at cap / multiplier: through the game's Reflex interval (the place
+  NVIDIA's and AMD's generators expect a limiter), else after the last present of a game frame when the game's own
+  thread presents them all, else not at all (FSR 3's presenter thread without Reflex: reported as not applied).
+  A generator below the layer (Smooth Motion, lsfg-vk) cannot be seen; its multiplier is set by hand. On this
+  machine the default implicit-layer order puts presentmon above NVIDIA's `VK_LAYER_NV_present`.
+  - **How a generator's presents are spaced at the layer says nothing about the screen.** NVIDIA's driver here
+    (620.85.02) lists `VK_NV_present_metering` and its `_nvngx.dll` names flip metering: a generator can hand the
+    presents of one game frame over at once and leave their spacing to the driver (the extension is there; no
+    game was observed using it here). So several presents per game frame from another thread are taken for a
+    generator's, evenly spaced or in bunches, and are paced through Reflex only.
+    `VkSetPresentConfigNV` (`numFramesPerBatch`, extends `VkPresentInfoKHR`) may name the batch size; it is not
+    read (nothing here to check its meaning against).
+  - **DLSS frame generation: the driver spaces the PRESENTED frames by the Reflex interval, not the game's.**
+    Measured 2026-12-14 on The Witcher 3 (DX12 through vkd3d-proton, RTX 5070 Ti, 620.85.02, FIFO, 240 Hz, HDR;
+    DLSS frame generation, 3 presents per rendered frame from another thread than the Reflex sleep's), the
+    interval set through this layer:
+
+    | `minimumIntervalUs` | presents per second | rendered frames per second |
+    |---|---|---|
+    | none | 68.4 (GPU-bound) | 22.7 |
+    | 16667 | 60.3 | 20.1 |
+    | 33333 | 30.3 | 10.1 |
+    | 50000 | 20.3 | 6.8 |
+
+    The mean gap between presents was 0.996 of the interval. So the interval N / cap divided the cap twice there:
+    cap 60 with the multiplier at 3 gave 20 presented and 6.8 rendered frames per second (the user's "it is just
+    lagging"). The simulated generator below is paced per game frame by the same driver. What differs: vkd3d-proton
+    puts `VK_LATENCY_MARKER_OUT_OF_BAND_PRESENT_START_NV` / `_END_NV` around every `vkQueuePresentKHR`, with the
+    low-latency frame id as `presentID`, so the presents of one rendered frame carry one id. What makes the
+    driver space presents is not known (closed driver); these markers by themselves do not (below).
+    The layer now decides per swapchain (`FgPaceProbe`, `src/layer/fg_detect.hpp`): presents marked in groups
+    (at least 4 repeats of the previous id among 16 markers) start it at 1 / cap, and timing has the last word:
+    three windows in a row (each at least 8 presents and 500 ms under one interval, the first after a change not
+    judged: 2 s in all at 16 presents a second or more) with a mean present gap under 0.95 of the interval go back
+    to N / cap and the markers are not believed again on that swapchain; three with the gap within 3 % of the
+    interval go to 1 / cap without any marker.
+    That last rule also fits a game that presents at cap / N for a reason of its own (GPU-bound there, its own
+    limiter, V-Sync at half the cap). So it is on probation: when the presents stay as far apart as before under
+    the shorter interval for three windows, the driver did not space them; back to N / cap, and presents pinned to
+    that interval are not believed again on that swapchain or its successors (another cap or multiplier is another
+    interval and another try). Such a game sees its interval at 1 / cap for about 2 s, once, which does not bind it.
+    These numbers are design choices around the one measurement (0.4 % fast, a mean gap good to about 1 %).
+    What the timing cannot see: a generator taken for present-paced wrongly that then runs up to 5 % over the cap
+    (gap between 0.95 and 1 of the interval), and a marked generator that is not spaced by its presents runs at up
+    to N times the cap for the 2 s it takes to notice, once.
+    What a swapchain found out goes to the one that replaces it, also when the game destroys the old one first (by
+    surface, good for 5 s).
+    `presentmon cap status` says "the driver spaces the presented frames" when 1 / cap is in force.
+    Seen in the same game: its frame generation option read 2x while 3 presents came per rendered frame.
+    The markers alone are not what makes the driver do it: `vk_truth --framegen-oob` sends the same markers
+    (`test_marked_presents_*`, 2026-12-14, same driver, cap 120, 3 runs each) and its game frames stay paced by the
+    interval. The layer took the markers at their word, saw presents faster than the interval, and went back to
+    N / cap: 119.61-119.63 presents per second with 2 presents per game frame, 119.74-119.75 with 3. So in a game
+    the markers only pick the starting assumption; the timing decides.
+    Not measured: the fixed layer on that game after a restart with the multiplier at 2x or auto (expected: 16667 us
+    at cap 60), other DLSS frame generation games, FSR 3 with Anti-Lag 2 / Reflex.
+  - **Measured with a simulated generator** (`vk_truth --framegen`, `tests/e2e/test_fg_cap.py`; 2026-12-13, RTX 5070
+    Ti, 620.85.02, KWin, composited window on a 120 Hz fixed-refresh screen, mailbox, 1 ms of CPU work per game
+    frame, no GPU load). The generated presents come first, the real one last, as in FidelityFX's frame
+    interpolation swapchain; nothing is interpolated. Each cell: the layer's cap / the same app capping itself at
+    cap / multiplier with no layer cap (the baseline is the app's own limiter, not an uncapped run). Cap 109.6 fps
+    at 2 presents per game frame (164.4 at 3): a game frame every 18.25 ms = 2.19 refresh intervals, so every run
+    passes through the same 100 phases of the refresh every 100 frames (at a whole number of refresh intervals each
+    run keeps the phase it started with and runs cannot be compared). Medians of 5 runs of 9 s each (3 for the
+    controls), measured after the first 2 s.
+
+    | Generator, where the layer waits | game frame every | between the presents of a game frame | frame start to driver has the real present | real frame's start to screen |
+    |---|---|---|---|---|
+    | game thread presents both, Reflex interval | 18.30 / 18.25 ms | 0.047 / 0.046 ms | 1.147 / 1.144 ms | 9.98 / 9.87 ms |
+    | the same, 3 presents | 18.30 / 18.25 | 0.033, 0.106 / 0.032, 0.107 | 1.205 / 1.188 | 10.06 / 10.09 |
+    | game thread presents both, `--no-reflex`: wait after the last present | 18.25 / 18.25 | 0.032 / 0.045 | 1.145 / 1.146 | 9.94 / 9.89 |
+    | presenter thread, evenly spaced, Reflex interval | 18.30 / 18.25 | 9.105 / 9.079 | 10.22 / 10.19 | 18.27 / 18.03 |
+    | control: a wait after the driver in every present (`--fg-layer above` forced on the first app) | 36.5 / 18.25 | 17.24 / 0.046 | 18.36 / 1.148 | 24.83 / 9.95 |
+    | control: a wait before the driver in every present (front edge placement, first app without Reflex, nothing set) | 18.25 / 18.25 | 8.118 / 0.046 | 18.29 / 1.150 | 26.18 / 10.10 |
+
+    - The 0.05 ms on the Reflex rows is NVIDIA's constant (above; 0.050 to 0.053 ms here): the rate is the
+      driver's, 0.3 % under the cap.
+    - Screen times: with Reflex alone only the real present of `vk_truth` carries a present id, so the last column
+      is over real frames, and the generated frames' time on screen is not in the rows above. With an id on every
+      present (`--app-present-id`, presenter thread, Reflex interval) all but 1 of 385 generated presents got a
+      screen time with the layer's cap and with the app's own, no present reached the screen before an earlier
+      one or within 0.1 ms of it, and the other numbers stayed (9.108 / 9.083 ms between presents, 18.69 / 19.27
+      ms to the screen).
+    - Order: no present record out of call order and none missing between the first and the last, no generated
+      frame dropped by the presenter thread, in every run of both sides.
+    - Run to run: a run's median to the screen follows the compositor's lead in that run (how long before a refresh
+      it takes the window's newest frame: mostly 4.6 to 5.8 ms for game-thread presents here, 3.3 to 5.6 ms for a
+      presenter thread) one for one, and in some runs the lead is higher for the run's whole length, with either
+      limiter: in 16 of 200 compared runs (7 of 100 with the layer's cap, 9 of 100 with the app's own) it was 1.1 to
+      10.2 ms above the median of the side's calm runs (4.9 to 14.5 ms), and the median to the screen 1.1 to 11.0 ms
+      higher. They come in groups. Once the lead was 6.0, 6.6 and 10.8 ms in three of a case's five runs with the
+      layer's cap and 11.2 ms in two of the five with the app's own, and the median of the first five was 1.06 ms
+      above the other's although every number up to the driver was the same (0.03 ms between the presents, the
+      present 1.06 ms after the frame's start against 1.08): the test failed on the compositor. So each side's
+      screen numbers are now the median of the 3 of its 5 runs with the lowest lead (`calm_runs` in the test). Over
+      the 20 comparisons recorded so far that gives -0.22 to +0.26 ms between the sides (-0.58 to +1.06 with the
+      median of all five), and the test allows 1 ms. The runs are picked by the lead and not by their latency: a
+      wait in the present does not raise the lead (both controls: 15 to 16 ms more to the screen, lead 0.7 to 2.8 ms
+      lower), so runs with one are kept. A cap that added screen latency in one or two of five runs would pass, one
+      that added it in three of five is caught in 7 of 10 placements (always, with the median of all five), and one
+      that delayed all frames of some runs after the driver had them would pass as the compositor's lead. The time
+      up to the driver does not have that noise: the worst run of the layer's cap is within 0.04 ms of the app's
+      own median, the median run's 99th percentile within 0.21 ms.
+    - The two controls show what the checks catch. After the driver: half the rate, the two presents of a game frame
+      17 ms apart instead of 0.05, 15 ms more to the screen. Before the driver (what a limiter that does not
+      know about generated frames does): the rate holds, but the wait sits between the two presents (8.1 ms
+      instead of 0.05), the real frame reaches the driver 17.1 ms later and the screen 16.1 ms later.
+    - Where there is no safe place (presenter thread without Reflex, or Reflex use turned off) the rate stays
+      within 0.02 % of uncapped, from the first 250 ms on, and the status says why.
+  - **The first presents, before anything is counted.** Found by these tests: with the cap on from the start, the
+    plain cap's wait reached the first 10 presents of a presenter thread at 2x (56 ms in all) before the count
+    noticed the generator, and the app then started at about 88 instead of 990 game frames per second and needed 4.7
+    s to get its rate back (its pacer had measured the delayed hand-offs). Now nothing waits in a present until the
+    first 16-frame window of the game's Reflex sleeps has ended (docs/ARCHITECTURE.md, "Before the first window"): 0
+    delayed presents among the first 88, and the slowest 250 ms of the run is as fast as uncapped (1.02 ms per game
+    frame both). The price: where the Reflex interval is not used, a game without frame generation runs its first 16
+    frames uncapped, and a generator on the game's own thread until its S is counted (61 game frames in the first
+    250 ms instead of 14, measured at this cap).
+  - **Not measured:** a real frame-generation game beyond the one above (FSR 3, Smooth Motion, lsfg-vk; latency
+    and frame order under DLSS frame generation). The simulated generator presents the frames it is told to; it does not interpolate, wait for the next real frame,
+    load the GPU or meter its presents in the driver, and whether FSR 3's swapchain paces every present as the
+    simulated presenter does was not checked against a running game. Nor: FIFO present modes, VRR, fullscreen, a
+    GPU-bound game, bunches from another thread (the "Multi" layout), a presenter thread at 3x or more, a generator
+    on the game's thread in a game without Reflex (not recognised: with no multiplier set the cap waits in every
+    present, as a limiter that knows nothing of frame generation does; the second control above is that with early
+    placement. With `--fg N` the cap is not applied and the status says why. `--fg-layer below-sync` does not help:
+    it needs the game's Reflex calls to tell a game frame's last present), and `--fg-layer above` with a generator
+    really below the layer. And every detection number is a design choice: 16-frame windows, 2 presents of slack per
+    window (one game frame's presents when they come from another thread than the Reflex sleep), 3 clean windows
+    with the same count (6 while the count keeps changing), 4 presents ahead before the waits go, 8 windows of
+    settling, 500 ms / 5 s / 30 s without Reflex sleeps, and the time between sleeps as the mean of the middle half
+    of the last 16.
+  - **With the other placements** (merged 2026-12-13; the placements and frame generation were built apart). The
+    interval is cap / multiplier for every placement, the back edge clock and the predictor included. Back edge
+    keeps its clock where a wait after the present is allowed (generator below the layer; game thread presents
+    them all: the clock ticks once per game frame, after its last present). Front edge and predictive need a wait
+    before the present: only with one present per game frame (no generator seen, or one below the layer), else
+    async is used and the status says so. The compositor gap is off wherever the frame-thread holds are. Only front
+    edge at 2 presents per game frame is measured (the second control above, a generator nothing told the layer
+    about); back edge and predictive with a generator are not, simulated or real.
 - **The "just under VRR maximum" cap.** `floor(hz - hz^2/3600)` (224 at 240 Hz, 138 at 144) is a community
   estimate; we found no NVIDIA source.
 - **Rate accuracy:** an absolute grid holds the rate exactly (0.000 %). MangoHud's relative sleep runs 0.003-0.007 %
-  slow, NVIDIA's Reflex interval 0.5 % slow.
+  slow, NVIDIA's Reflex interval a constant 0.05 ms long (0.3 % at 60 fps, 0.5 % at 100, 0.6 % at 120).
 - **Frame-to-frame jitter** (sd of the app's present intervals): ours 0.011-0.028 ms, MangoHud's 0.026-0.031 ms.
   On screen, run-to-run noise (0.14-0.69 ms under VRR) is larger than either.
 
@@ -267,7 +436,30 @@ Latency at 100 fps, from the game's frame start to the first pixel (medians of 2
 ## 9. Measuring well
 
 - **Latency on a composited fixed-refresh window varies by up to ~12 ms between runs.** One `DXVK_FRAME_RATE` run
-  read 22 ms, the repeat 10. Compare medians of 3 runs.
+  read 22 ms, the repeat 10. Compare medians of 3 runs. Two causes were measured (2026-12-13, KWin, 120 Hz fixed
+  refresh, RTX 5070 Ti, 620.85.02):
+  - **A frame rate that divides the refresh rate keeps one refresh phase for a whole run.** A frame waits for the
+    next refresh, 0 to one refresh interval depending on where in the interval it was presented. At exactly 60 fps
+    on 120 Hz every frame of a run lands at the same place: three runs read 6.4, 9.4 and 12.6 ms, each constant to
+    0.1 ms. A cap whose interval is slightly off (NVIDIA's Reflex interval, 0.05 ms long) drifts through all phases
+    in seconds and reads 7 to 15 ms within one run. Neither compares with the other. Use a frame interval of
+    (k + 0.19) refresh intervals: every run then covers all phases every 100 frames (`beat_cap` in
+    `tests/e2e/test_fg_cap.py`).
+  - **The compositor sometimes takes a window's frames much earlier before the refresh, for a whole run.** Shown
+    time = the first refresh at least L after the driver has the present. L depends on how the window presents:
+    2 ms for one present every 18 ms, 3.5-3.9 ms for two evenly spaced, 5 ms for two back to back (a frame
+    generator's burst). About one run in 12 (16 of 200), L is 1 to 10 ms higher from the run's first frame to its
+    last, and after the highest ones (14-17 ms) falls back over the next two runs (about 20 s), although those
+    are other processes: the whole latency distribution moves up by up to 12 ms, continuously, not in refresh
+    steps. 9 of the 16 were runs that capped themselves with no layer cap, 7 were under the layer's cap. So it
+    is desktop state, not the cap; the cause inside KWin was not looked for. One run in about 40 read 0.9 ms low
+    instead. A median of 3 fails when two runs of one side are in such an episode, and a median of 5 failed once
+    when three were. Run the two sides of a comparison in turn (a, b, a, b, ...), not in two blocks, five runs
+    each, measure L in every run (5th percentile of shown time - the driver's end of the present) and take the
+    median of the three runs of each side with the lowest L (section 6, "Run to run"). Picking runs would hide a
+    difference that shows in some runs only, so also compare a number no compositor is in, on the worst run: the
+    frame's start to the driver's end of the present's queue operations (`MsRenderPresentLatency` + the present's
+    start - the frame's start). It repeats to 0.01 ms.
 - **Keep test windows from disturbing the desktop.** Proton test windows without a Steam app ID get the class
   `steam_proton`: give them a window rule, or they open on the main screen. A covered or unfocused test window
   never gets VRR.

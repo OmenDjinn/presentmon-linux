@@ -4,6 +4,7 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <cmath>
 #include <vector>
 
@@ -123,6 +124,58 @@ TEST(FrameLimiter, ALateFrameMovesTheGridInsteadOfCatchingUp)
 	EXPECT_EQ(lim.stats().reanchors, 1u);
 }
 
+TEST(FrameLimiter, ClockSyncWaitsForTheNextTickAfterAHitch)
+{
+	// Back edge sync: one 25 ms frame at a 10 ms cap. Async (the default) lets the next frame start right after it
+	// and carries on from there; clock sync makes it wait for the clock's next tick (two ticks missed, skipped), so
+	// frames keep starting on the same phase.
+	for (const bool clockSync : {false, true})
+	{
+		FakeClock clock;
+		clock.wakeLateNs = 0;
+		FrameLimiter lim(clock);
+		lim.setInterval(ms(10));
+		lim.setClockSync(clockSync);
+		const auto before = run(lim, clock, 20, ms(2));
+		const uint64_t phase = before.back() % ms(10);
+		clock.work(ms(25));
+		const uint64_t lateAt = clock.t;
+		const uint64_t waited = lim.wait();
+		const uint64_t released = clock.t;
+		const auto after = run(lim, clock, 10, ms(2));
+		if (!clockSync)
+		{
+			EXPECT_EQ(waited, 0u) << "async: the late frame's successor starts at once";
+			EXPECT_EQ(lim.stats().reanchors, 1u);
+			EXPECT_NEAR(double(after[0] - lateAt), double(ms(10)), 1000.0) << "then a whole interval from it";
+		}
+		else
+		{
+			EXPECT_NEAR(double(released - lateAt), double(ms(5)), 1000.0) << "waits for the next tick";
+			EXPECT_EQ(lim.stats().skippedTicks, 2u);
+			EXPECT_EQ(lim.stats().reanchors, 0u);
+			for (uint64_t r : after)
+				EXPECT_NEAR(double(r % ms(10)), double(phase), 1000.0) << "same phase as before the hitch";
+		}
+		for (size_t i = 1; i < after.size(); i++)
+			EXPECT_NEAR(double(after[i] - after[i - 1]), double(ms(10)), 1000.0) << i;
+	}
+}
+
+TEST(FrameLimiter, ClockSyncKeepsTheGridForWakeUpNoise)
+{
+	// Late by less than the tolerance: both stay on the grid (no tick skipped, no re-anchor).
+	FakeClock clock;
+	clock.wakeLateNs = 0;
+	clock.spinNs = 100'000;
+	FrameLimiter lim(clock);
+	lim.setInterval(ms(10));
+	lim.setClockSync(true);
+	const auto r = run(lim, clock, 501, ms(3));
+	EXPECT_EQ(lim.stats().skippedTicks, 0u);
+	EXPECT_NEAR(double(r.back() - r[1]) / double(r.size() - 2), double(ms(10)), 200.0);
+}
+
 TEST(FrameLimiter, WakeUpNoiseStaysOnTheGrid)
 {
 	// Late by less than the tolerance (min(500 us, T/8)): no re-anchor, the rate stays exact.
@@ -233,4 +286,255 @@ TEST(CapPolicy, ReflexInterval)
 	EXPECT_EQ(capIntervalUs(0.0), 0u);
 	EXPECT_EQ(mergedIntervalUs(0, 4465), 4465u);
 	EXPECT_EQ(mergedIntervalUs(16667, 4465), 16667u) << "the game's own lower cap stays";
+}
+
+// ---- Predictive edge sync -------------------------------------------------------------------
+
+TEST(EdgePredictor, StartsWithoutDelayThenReleasesByTheSmallestSlack)
+{
+	EdgePredictor p;
+	const uint64_t T = ms(10);
+	EXPECT_EQ(p.lead(T), int64_t(T)) << "nothing seen: no delay";
+	p.add(int64_t(ms(6)), T);
+	EXPECT_EQ(p.lead(T), int64_t(T)) << "a whole interval: no delay before a window has passed";
+	// 100 fps: windows of 100 presents. Slack 6-8 ms: the lead shrinks by half of 6 ms - margin (500 us + 2 ms / 8).
+	for (int i = 1; i < 100; i++)
+		p.add(int64_t(ms(i % 2 ? 8 : 6)), T);
+	EXPECT_EQ(p.windowsDone(), 1u);
+	const int64_t goal = int64_t(T) - (int64_t(ms(6)) - int64_t(ms(0.75)) + 1) / 2;
+	// Slewed: at most T/64 (156 us) per present.
+	int64_t before = p.lead(T);
+	for (int i = 0; i < 30; i++)
+	{
+		p.add(int64_t(ms(5)), T);
+		EXPECT_LE(before - p.lead(T), int64_t(T / 64)) << i;
+		before = p.lead(T);
+	}
+	EXPECT_EQ(p.lead(T), goal);
+	// A window whose smallest slack is the margin keeps the lead.
+	for (int i = 30; i < 100; i++)
+		p.add(int64_t(ms(0.75)) + (i % 2 ? int64_t(ms(2)) : 0), T);
+	EXPECT_EQ(p.windowsDone(), 2u);
+	p.add(int64_t(ms(1)), T);
+	EXPECT_EQ(p.lead(T), goal);
+}
+
+TEST(EdgePredictor, ALatePresentRaisesTheLeadAtOnceAndOnlyOnce)
+{
+	EdgePredictor p;
+	const uint64_t T = ms(10);
+	for (int i = 0; i < 130; i++)
+		p.add(int64_t(ms(i < 100 ? 6 : 3)), T);
+	const int64_t lead = p.lead(T);   // 7.375 ms, slewed there
+	p.add(-int64_t(ms(1)), T);       // 1 ms late
+	EXPECT_EQ(p.lead(T), lead + int64_t(ms(1)) + EdgePredictor::kBaseMarginNs);
+	// The next frame, still released under the old lead, is late too: no second raise on top.
+	const int64_t raised = p.lead(T);
+	p.add(-int64_t(ms(0.9)), T);
+	EXPECT_EQ(p.lead(T), raised);
+	// A game slower than the cap: the lead runs to two intervals (no delay) and stays there.
+	for (int i = 0; i < 50; i++)
+		p.add(-int64_t(ms(2)), T);
+	EXPECT_EQ(p.lead(T), int64_t(2 * T));
+	// A changed interval starts over.
+	EXPECT_EQ(p.lead(ms(5)), int64_t(ms(5))) << "another interval: no delay";
+	p.add(int64_t(ms(3)), ms(5));
+	EXPECT_EQ(p.lead(ms(5)), int64_t(ms(5)));
+}
+
+TEST(EdgePredictor, DelayUntilSleepsOnlyToANearFutureTarget)
+{
+	FakeClock clock;
+	clock.wakeLateNs = 0;
+	EXPECT_EQ(delayUntil(clock, clock.t - 1, ms(10)), 0u) << "past";
+	EXPECT_EQ(delayUntil(clock, clock.t + ms(11), ms(10)), 0u) << "too far away: stale";
+	EXPECT_EQ(clock.sleeps, 0u);
+	const uint64_t t0 = clock.t;
+	EXPECT_EQ(delayUntil(clock, t0 + ms(4), ms(10)), ms(4));
+	EXPECT_EQ(clock.t, t0 + ms(4));
+	clock.failSleeps = true;
+	EXPECT_EQ(delayUntil(clock, clock.t + ms(4), ms(10)), 0u) << "a refused sleep delays nothing (never spins)";
+}
+
+namespace {
+
+enum class Edge { Back, Front, Predictive };
+
+struct EdgeRun
+{
+	std::vector<double> startStepsMs;  // between frame starts (the game's own frame step)
+	std::vector<double> intervalsMs;   // between the driver's present calls
+	std::vector<double> latencyMs;     // frame start to its driver present
+	uint64_t delayedNs = 0;            // predictive: total delay of frame starts
+};
+
+// One thread, as a native Vulkan game: the frame's work, the present call (front edge wait, the driver's present,
+// back edge wait or the predictive delay), the next frame. Work per frame from `work`.
+EdgeRun simulateEdge(Edge edge, const std::vector<uint64_t> &work, uint64_t T)
+{
+	FakeClock clock;
+	clock.wakeLateNs = 5'000;
+	FrameLimiter lim(clock);
+	lim.setInterval(T);
+	EdgePredictor pred;
+	EdgeRun out;
+	uint64_t lastPresent = 0, lastStart = 0;
+	for (uint64_t w : work)
+	{
+		const uint64_t start = clock.t;
+		if (lastStart)
+			out.startStepsMs.push_back(double(start - lastStart) / 1e6);
+		lastStart = start;
+		clock.work(w);
+		if (edge == Edge::Predictive && lim.nextDeadline())
+			pred.add(int64_t(lim.nextDeadline()) - int64_t(clock.t), T);
+		if (edge != Edge::Back)
+			lim.wait();
+		if (lastPresent)
+			out.intervalsMs.push_back(double(clock.t - lastPresent) / 1e6);
+		lastPresent = clock.t;
+		out.latencyMs.push_back(double(clock.t - start) / 1e6);
+		clock.work(50'000);   // the driver's present
+		if (edge == Edge::Back)
+			lim.wait();
+		if (edge == Edge::Predictive && lim.nextDeadline())
+		{
+			const int64_t target = int64_t(lim.nextDeadline()) - pred.lead(T);
+			if (target > 0)
+				out.delayedNs += delayUntil(clock, uint64_t(target), 2 * T);
+		}
+	}
+	return out;
+}
+
+// DXVK with V-Sync off: the game thread hands each frame to a submit thread (which presents it, after the front edge
+// wait) and its Present(n) returns once the frame thread has released frame n-1, after that frame's present (and,
+// predictive, after a delay to the release target published by that present). So the frame a release starts is
+// presented two slots later. Front edge or predictive only.
+EdgeRun simulateDxvk(Edge edge, const std::vector<uint64_t> &work, uint64_t T)
+{
+	FakeClock clock;   // the submit thread
+	clock.wakeLateNs = 5'000;
+	FrameLimiter lim(clock);
+	lim.setInterval(T);
+	EdgePredictor pred;
+	EdgeRun out;
+	const uint64_t t0 = clock.t;
+	uint64_t signalPrev2 = t0, signalPrev1 = t0, lastCall = t0, lastPresent = 0;
+	for (uint64_t w : work)
+	{
+		const uint64_t start = std::max(signalPrev2, lastCall);   // Present(n-1) returned
+		const uint64_t call = start + w;
+		lastCall = call;
+		if (call > clock.t)
+			clock.t = call;   // the submit thread takes the frame
+		if (edge == Edge::Predictive && lim.nextDeadline())
+			pred.add(int64_t(lim.nextDeadline()) - int64_t(clock.t), T);
+		lim.wait();
+		if (lastPresent)
+			out.intervalsMs.push_back(double(clock.t - lastPresent) / 1e6);
+		lastPresent = clock.t;
+		out.latencyMs.push_back(double(clock.t - start) / 1e6);
+		clock.work(50'000);
+		uint64_t signal = std::max(clock.t, signalPrev1);   // the frame thread, after the present
+		if (edge == Edge::Predictive && lim.nextDeadline())
+		{
+			const int64_t target = int64_t(lim.nextDeadline()) - pred.lead(T);
+			if (target > int64_t(signal) && uint64_t(target) - signal <= 2 * T)
+			{
+				out.delayedNs += uint64_t(target) - signal;
+				signal = uint64_t(target);
+			}
+		}
+		signalPrev2 = signalPrev1;
+		signalPrev1 = signal;
+	}
+	return out;
+}
+
+// Uniform work in [lo, hi] ms, deterministic.
+std::vector<uint64_t> jitteryWork(size_t n, double lo, double hi)
+{
+	std::vector<uint64_t> w;
+	uint64_t x = 0x9E3779B97F4A7C15ull;
+	for (size_t i = 0; i < n; i++)
+	{
+		x = x * 6364136223846793005ull + 1442695040888963407ull;
+		w.push_back(ms(lo + (hi - lo) * double(x >> 11) / double(1ull << 53)));
+	}
+	return w;
+}
+
+double spread(std::vector<double> v, size_t skip)
+{
+	v.erase(v.begin(), v.begin() + std::ptrdiff_t(std::min(skip, v.size())));
+	std::sort(v.begin(), v.end());
+	return v.back() - v.front();
+}
+
+double mean(const std::vector<double> &v, size_t skip)
+{
+	double s = 0;
+	for (size_t i = skip; i < v.size(); i++)
+		s += v[i];
+	return s / double(v.size() - skip);
+}
+
+} // namespace
+
+TEST(EdgeSync, PredictiveIsAsEvenAsFrontEdgeWithLessLatency)
+{
+	// 100 fps cap, work 2-4 ms per frame: back edge passes the work's variation to the present intervals; front edge
+	// and predictive keep them on the grid; predictive starts frames just in time once its windows (100 presents
+	// each, half steps) have converged: frame start to present ~ the longest work + margin (500 us + 2 ms / 8).
+	const auto work = jitteryWork(1500, 2.0, 4.0);
+	const EdgeRun back = simulateEdge(Edge::Back, work, ms(10));
+	const EdgeRun front = simulateEdge(Edge::Front, work, ms(10));
+	const EdgeRun pred = simulateEdge(Edge::Predictive, work, ms(10));
+	EXPECT_GT(spread(back.intervalsMs, 2), 1.5) << "back edge: intervals follow the work";
+	EXPECT_LT(spread(front.intervalsMs, 2), 0.02);
+	EXPECT_LT(spread(pred.intervalsMs, 2), 0.02) << "predictive: no frame misses its deadline";
+	EXPECT_NEAR(mean(front.latencyMs, 2), 10.0, 0.1) << "front edge: a frame starts a whole interval before its present";
+	EXPECT_NEAR(mean(pred.latencyMs, 1000), 4.0 + 0.05 + 0.5 + 0.25, 0.3);
+	EXPECT_LT(mean(pred.latencyMs, 1000), mean(back.latencyMs, 2) + 2.0);
+	EXPECT_NEAR(mean(pred.intervalsMs, 2), 10.0, 0.01) << "the rate is the cap";
+	// The game's own frame step (start to start) changes by at most the slew while the lead converges: no single
+	// long simulation step (animation error).
+	for (size_t i = 2; i < pred.startStepsMs.size(); i++)
+		EXPECT_NEAR(pred.startStepsMs[i], 10.0, 10.0 / 64 + 0.02) << i;
+}
+
+TEST(EdgeSync, PredictiveFindsTheReleaseUnderDxvksTwoSlotPipeline)
+{
+	// Front edge on DXVK's submit thread: a frame starts two intervals before its present. Predictive, with the
+	// hold on the frame thread as its delay, converges to frames that start just in time all the same.
+	const auto work = jitteryWork(2000, 2.0, 4.0);
+	const EdgeRun front = simulateDxvk(Edge::Front, work, ms(10));
+	const EdgeRun pred = simulateDxvk(Edge::Predictive, work, ms(10));
+	EXPECT_NEAR(mean(front.latencyMs, 10), 20.0, 0.2);
+	EXPECT_LT(spread(pred.intervalsMs, 1500), 0.02);
+	EXPECT_LT(mean(pred.latencyMs, 1500), 5.5);
+	EXPECT_NEAR(mean(pred.intervalsMs, 1500), 10.0, 0.01);
+}
+
+TEST(EdgeSync, PredictiveNeverSlowsAGameBelowTheCap)
+{
+	// 12 ms of work at a 10 ms cap: every frame is late, nothing may delay the next one.
+	const EdgeRun pred = simulateEdge(Edge::Predictive, std::vector<uint64_t>(300, ms(12)), ms(10));
+	EXPECT_EQ(pred.delayedNs, 0u);
+	EXPECT_NEAR(mean(pred.intervalsMs, 2), 12.05, 0.01);
+}
+
+TEST(EdgeSync, ASpikeFallsBackToFrontEdgeForAWindow)
+{
+	// One 25 ms frame among 3 ms ones at 100 fps: it misses (as with any limiter); the frames after it stay on the
+	// grid (front edge until a window has passed), then frames start just in time again (half steps: a few windows).
+	std::vector<uint64_t> work(1600, ms(3));
+	work[800] = ms(25);
+	const EdgeRun pred = simulateEdge(Edge::Predictive, work, ms(10));
+	EXPECT_LT(pred.latencyMs[790], 4.0) << "just in time before the spike";
+	for (size_t i = 802; i < pred.intervalsMs.size(); i++)
+		EXPECT_NEAR(pred.intervalsMs[i], 10.0, 0.02) << i;
+	EXPECT_GT(pred.latencyMs[850], 9.0) << "after the spike: front edge";
+	EXPECT_LT(pred.latencyMs[1590], 4.0) << "windows later: just in time again";
 }

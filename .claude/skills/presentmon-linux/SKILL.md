@@ -39,7 +39,7 @@ skips it). `x86_64-w64-mingw32-g++` at configure time builds the Proton test pro
 
 ```bash
 ctest --test-dir build/all -LE live -j8      # unit, CSV gold files, CLI, layer, GUI smoke: ~45 s, no windows
-ctest --test-dir build/all -L live           # opens windows, measures timing: ~5+ min, one at a time
+ctest --test-dir build/all -L live           # opens windows, measures timing: ~20 min, one at a time
 ```
 
 Run one e2e module or test directly (faster to iterate):
@@ -64,7 +64,8 @@ cd tests/e2e && PML_BUILD_DIR=$PWD/../../build/all python3 runtests.py test_cap.
 PRESENTMON_LAYER=1 %command%                              # Steam launch options (layer installed in ~/.local)
 presentmon --process_name Game.exe --output_file run.csv --qpc_time --timed 30 --terminate_after_timed
 presentmon list            # live processes, overlay and cap state, swapchains
-presentmon cap 141         # also: auto, off, status, --placement late|early
+presentmon cap 141         # also: auto, off, status, --placement async|back|front|predictive (RTSS modes; late=async, early=front),
+                           # --fg auto|off|1..6 (frame generation: the cap is the presented rate), --compositor-gap US
 PRESENTMON_LOG=info        # layer log on stderr, one line per decision ("frame cap: ... via ...")
 build/all/bin/ring_dump --pid N --info   # raw records: present_id, flags, screen_ns, cap_wait_ns
 ```
@@ -80,6 +81,11 @@ move the old `.so` aside first instead of overwriting it** (`mv lib.so lib.so.ol
    - Present: `--present-mode fifo|mailbox|immediate`.
    - Window: `--fullscreen --display D`.
    - DXVK-like behaviour: `--ll2` (Reflex), `--app-present-id`, `--app-timing`.
+   - Frame generation: `--framegen M` (M-1 generated presents per real frame), `--framegen-shape burst|async`,
+     `--framegen-handoff drop|block`, `--framegen-thread-name NAME`; with `--ll2` the layer
+     counts it like a Reflex game with frame generation (a simulation). `--framegen-oob` adds vkd3d-proton's
+     out-of-band present markers (DLSS frame generation: the driver then spaces presents, FINDINGS 6).
+     `tests/e2e/test_fg_cap.py` uses them.
    - `--log truth.csv` writes its own timestamps for every frame.
 2. Run it through `pmltest.run_scenario(...)` (CSV and truth come back matched), or copy the pattern in
    `tests/e2e/test_cap.py`. Under Proton use `test_proton.run_proton(...)` and `Aligned`: the k-th present record is
@@ -98,7 +104,9 @@ move the old `.so` aside first instead of overwriting it** (`mv lib.so lib.so.ol
 | GPU start one frame early | Calibration skew between GPU timestamps and present timing | GPU-timeline attribution with slack (FINDINGS 3) |
 | CPU columns odd under DXVK | They describe DXVK's presenter thread | Expected (FINDINGS 4) |
 | A cap adds a frame of latency under DXVK/vkd3d | Wait sits on the submit thread | Frame-thread holds; DXVK + V-Sync on can't be reached (FINDINGS 5-6) |
+| Predictive cap: one late frame a few seconds in (DXVK), latency high at first | Its lead converges over ~6 s (DXVK's queued frame hides the slack) and drains that frame once | Expected (FINDINGS 6); `PRESENTMON_LOG=debug` logs the lead per window; judge it after convergence |
 | Cap "holds" but the game runs fast | Hold engaged on a non-pacing thread, or a backstop wait became the pacer | Steady-pattern detection, average-interval check (FINDINGS 6) |
+| Cap with frame generation shows cap / multiplier frames (the game "lags") | The driver spaces the presented frames by the Reflex interval (DLSS frame generation), and the interval was N / cap | `presentmon cap status` must say "the driver spaces the presented frames"; `FgPaceProbe`, FINDINGS 6 |
 | VRR readout jittery/unstable or off mid-run | KWin switched VRR off (focus moved), or another screen renders animations | `VRR_ENABLED` timeline; FINDINGS 7 |
 | VRR readout differs from the monitor's own counter | It must count panel refreshes on the game's own output: wrong output's VRR state (another screen on policy "Always"), frames under the VRR floor (the NVIDIA display engine re-scans), tearing above the maximum | `PRESENTMON_LOG=info`: "refresh cycle" line names the output's mode; `vrr.hpp` top comment; FINDINGS 1 and 7 |
 | Test window opens on the wrong screen although a rule forces one | The rule is applied late or not at all for a new window | Start it, then `kwin-test-rule add <class> <output> above` (moves the open window), then `check` |

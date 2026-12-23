@@ -15,6 +15,8 @@
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
+#include <cmath>
+#include <condition_variable>
 #include <csignal>
 #include <cstdarg>
 #include <cstdint>
@@ -23,11 +25,14 @@
 #include <cstring>
 #include <ctime>
 #include <map>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
 
+#include <pthread.h>
 #include <sys/resource.h>
+#include <sys/syscall.h>
 #include <unistd.h>
 
 #include <pml/clock.hpp>
@@ -73,25 +78,35 @@ void onSignal(int sig) { g_signal.store(sig); }
 
 // A driver call that never returns would hang a test run forever. Every potentially blocking
 // call records where it is; a watchdog thread reports a stall and exits with the Vulkan-error code.
-std::atomic<const char *> g_where{ "startup" };
-std::atomic<uint64_t> g_whereSince{ 0 };
+// Slot 0 is the render thread, slot 1 the --framegen presenter thread (each thread records in its own).
+struct WatchSlot
+{
+	std::atomic<const char *> where{ "startup" };
+	std::atomic<uint64_t> since{ 0 };   // 0 = idle: waiting for work is not a stall
+};
+WatchSlot g_watch[2];
+thread_local int t_watchSlot = 0;
 inline void at(const char *where)
 {
-	g_where.store(where, std::memory_order_relaxed);
-	g_whereSince.store(monotonicNs(), std::memory_order_relaxed);
+	WatchSlot &w = g_watch[t_watchSlot];
+	w.where.store(where, std::memory_order_relaxed);
+	w.since.store(monotonicNs(), std::memory_order_relaxed);
 }
+inline void idle() { g_watch[t_watchSlot].since.store(0, std::memory_order_relaxed); }
 
 void watchdogMain(double limitSeconds)
 {
 	for (;;) {
 		struct timespec ts{ 0, 250'000'000 };
 		nanosleep(&ts, nullptr);
-		uint64_t since = g_whereSince.load(std::memory_order_relaxed);
-		if (since && double(monotonicNs() - since) > limitSeconds * 1e9) {
-			fprintf(stderr, "[vk_truth] WATCHDOG: no progress for %.0f s, stuck in \"%s\"; aborting (exit %d)\n", limitSeconds,
-			        g_where.load(), kExitVulkan);
-			fflush(stdout);
-			_exit(kExitVulkan);
+		for (auto &w : g_watch) {
+			uint64_t since = w.since.load(std::memory_order_relaxed);
+			if (since && double(monotonicNs() - since) > limitSeconds * 1e9) {
+				fprintf(stderr, "[vk_truth] WATCHDOG: no progress for %.0f s, stuck in \"%s\"; aborting (exit %d)\n", limitSeconds,
+				        w.where.load(), kExitVulkan);
+				fflush(stdout);
+				_exit(kExitVulkan);
+			}
 		}
 	}
 }
@@ -132,6 +147,12 @@ struct Options
 	std::string timeDomain = "auto";
 	double watchdog = 10;
 	bool resizeTest = false;
+	uint32_t framegen = 0;       // --framegen M: every rendered frame reaches vkQueuePresentKHR as M-1 generated presents + the real one
+	std::string fgShape;         // --framegen-shape: async (default) | burst
+	std::string fgHandoff;       // --framegen-handoff: drop (default) | block; async only
+	std::string fgThreadName;    // --framegen-thread-name: name of the async presenter thread (kernel limit: 15 characters)
+	bool fgThreadNameSet = false;
+	bool fgOob = false;          // --framegen-oob: out-of-band present markers with the rendered frame's id around every present
 	bool help = false;
 };
 
@@ -190,6 +211,29 @@ void printHelp()
 		"                       surface reports it, else QUEUE_OPERATIONS_END)\n"
 		"  --time-domain D      auto | monotonic | stage | swapchain (time domain requested for\n"
 		"                       --app-timing; auto prefers CLOCK_MONOTONIC)\n"
+		"frame generation (several presents per rendered frame; truth.csv gets one row per present)\n"
+		"  --framegen M         every rendered (real) frame is presented as M-1 generated presents followed by the real\n"
+		"                       one (M = 2..6, default off); generated images are a plain clear colour, no interpolation.\n"
+		"                       --fps, --cpu-ms, --jitter-ms, --stutter-* and --ll2 act on the rendered frames, so\n"
+		"                       --framegen with --ll2 is a Reflex game with frame generation; --gpu-ms goes with the real present.\n"
+		"                       --frame-latency counts rendered frames here (M x N presents in flight).\n"
+		"                       Presents carry no present id unless --app-present-id or --app-timing is given\n"
+		"                       (with --ll2 alone only the real present carries one, for the latency markers).\n"
+		"                       Not with --input-reactive.\n"
+		"  --framegen-shape S   async | burst (default async)\n"
+		"                         async  modelled on FidelityFX's frame interpolation swapchain: the render thread hands each frame\n"
+		"                                to a presenter thread (single-slot mailbox) and goes on; the presenter paces the\n"
+		"                                M presents of a frame at 1/M of the average hand-off interval (minus 0.1 x its\n"
+		"                                deviation and 0.1 ms)\n"
+		"                         burst  the render thread itself issues the M presents back to back\n"
+		"  --framegen-handoff H drop | block (default drop; async only): a frame still waiting in the mailbox is\n"
+		"                       overwritten and counted as dropped (drop), or the render thread waits (block)\n"
+		"  --framegen-oob       with --ll2: every present of a rendered frame, generated ones too, goes between\n"
+		"                       OUT_OF_BAND_PRESENT_START/END latency markers that carry that frame's id, as vkd3d-proton\n"
+		"                       does for DLSS frame generation: the driver learns which presents are one game frame's\n"
+		"  --framegen-thread-name NAME\n"
+		"                       async only: the presenter thread's name, cut to the kernel's 15 characters (default\n"
+		"                       vk_truth-fg). FSR 3's presenter, \"AMD FSR Presenter Thread\", shows as \"AMD FSR Present\"\n"
 		"input\n"
 		"  --input-reactive     shift the pattern by relative mouse motion, with no smoothing\n"
 		"                       (also captures the pointer while the window is focused)\n"
@@ -287,6 +331,18 @@ bool parseArgs(int argc, char **argv, Options &o)
 		else if (a == "--ll2") o.ll2 = true;
 		else if (a == "--ll2-interval-us") { if (!num(d) || d < 0 || d > 1e6) return false; o.ll2IntervalUs = uint32_t(d); o.ll2 = true; }
 		else if (a == "--input-reactive") o.inputReactive = true;
+		else if (a == "--framegen") {
+			if (!num(d)) return false;
+			if (d != std::floor(d) || d < 2 || d > 6) {
+				fprintf(stderr, "vk_truth: --framegen takes an integer from 2 to 6, not %s\n", v);
+				return false;
+			}
+			o.framegen = uint32_t(d);
+		}
+		else if (a == "--framegen-shape") { if (!(v = need())) return false; o.fgShape = v; }
+		else if (a == "--framegen-handoff") { if (!(v = need())) return false; o.fgHandoff = v; }
+		else if (a == "--framegen-oob") o.fgOob = true;
+		else if (a == "--framegen-thread-name") { if (!(v = need())) return false; o.fgThreadName = v; o.fgThreadNameSet = true; }
 		else {
 			fprintf(stderr, "vk_truth: unknown option %s (see --help)\n", a.c_str());
 			return false;
@@ -303,6 +359,43 @@ bool parseArgs(int argc, char **argv, Options &o)
 	    !oneOf(o.timeDomain, { "auto", "monotonic", "stage", "swapchain" })) {
 		fprintf(stderr, "vk_truth: invalid option value (see --help)\n");
 		return false;
+	}
+	if (!o.framegen && (!o.fgShape.empty() || !o.fgHandoff.empty() || o.fgThreadNameSet || o.fgOob)) {
+		fprintf(stderr, "vk_truth: --framegen-shape, --framegen-handoff, --framegen-oob and --framegen-thread-name need --framegen M\n");
+		return false;
+	}
+	if (o.fgOob && !o.ll2) {
+		fprintf(stderr, "vk_truth: --framegen-oob needs --ll2 (the markers are VK_NV_low_latency2's)\n");
+		return false;
+	}
+	if (o.framegen) {
+		if (o.fgShape.empty()) o.fgShape = "async";
+		if (!oneOf(o.fgShape, { "async", "burst" })) {
+			fprintf(stderr, "vk_truth: --framegen-shape takes async or burst, not %s\n", o.fgShape.c_str());
+			return false;
+		}
+		if (!o.fgHandoff.empty() && !oneOf(o.fgHandoff, { "drop", "block" })) {
+			fprintf(stderr, "vk_truth: --framegen-handoff takes drop or block, not %s\n", o.fgHandoff.c_str());
+			return false;
+		}
+		if (!o.fgHandoff.empty() && o.fgShape != "async") {
+			fprintf(stderr, "vk_truth: --framegen-handoff only applies to --framegen-shape async (burst has no mailbox)\n");
+			return false;
+		}
+		if (o.fgHandoff.empty()) o.fgHandoff = "drop";
+		if (o.fgThreadNameSet && o.fgShape != "async") {
+			fprintf(stderr, "vk_truth: --framegen-thread-name only applies to --framegen-shape async (burst has no presenter thread)\n");
+			return false;
+		}
+		if (o.fgThreadNameSet && o.fgThreadName.empty()) {
+			fprintf(stderr, "vk_truth: --framegen-thread-name needs a non-empty name\n");
+			return false;
+		}
+		if (!o.fgThreadNameSet) o.fgThreadName = "vk_truth-fg";
+		if (o.inputReactive) {
+			fprintf(stderr, "vk_truth: --input-reactive cannot be combined with --framegen (generated frames would ignore the input)\n");
+			return false;
+		}
 	}
 	if (o.appTiming && o.presentIdV1) {
 		fprintf(stderr, "vk_truth: --app-timing uses present_id2 IDs; it cannot be combined with --app-present-id v1\n");
@@ -326,6 +419,13 @@ struct Row
 	uint64_t stageTime = 0;      // CLOCK_MONOTONIC ns of the requested stage, 0 if none
 	uint32_t stage = 0;          // VkPresentStageFlagBitsEXT of that time
 	int32_t presentResult = 0;
+	// --framegen only (one row per vkQueuePresentKHR call; frame = running present index)
+	uint32_t kind = 0;           // 0 = real, 1..M-1 = which generated frame
+	uint64_t realFrame = 0;      // rendered frame this present belongs to
+	uint64_t seqEnter = 0, seqExit = 0;  // global counter bumped right before / after the call
+	uint32_t tid = 0;            // kernel thread id of the caller
+	uint64_t handoffNs = 0;      // when the render thread handed the frame to the presenter (async), else 0
+	uint64_t droppedBefore = 0;  // rendered frames overwritten in the mailbox since the previous row
 	enum Timing : uint8_t { None, Pending, Reported, Abandoned } timing = None;
 };
 
@@ -351,6 +451,24 @@ struct Slot
 	int64_t frame = -1; // frame whose GPU timestamps are still to be harvested
 };
 
+// One rendered frame on its way to the presents (--framegen): what the render thread knows about it.
+struct FgFrame
+{
+	uint64_t realFrame = 0;
+	uint64_t sleepStart = 0, sleepEnd = 0;
+	uint64_t cpuStart = 0, cpuEnd = 0;
+	uint64_t handoff = 0;    // async: when the render thread handed it over; burst: 0
+	uint64_t deltaNs = 0;    // async: minimum spacing between the presents of this frame
+};
+
+std::atomic<uint64_t> g_presentSeq{ 0 };
+
+uint32_t threadId()
+{
+	static thread_local uint32_t tid = uint32_t(syscall(SYS_gettid));
+	return tid;
+}
+
 class App
 {
 public:
@@ -363,8 +481,8 @@ private:
 	// SDL
 	SDL_Window *window = nullptr;
 	bool quit = false;
-	bool minimized = false;
-	bool needRecreate = false;
+	std::atomic<bool> minimized{ false };   // read by the presenter thread too
+	std::atomic<bool> needRecreate{ false };   // set by the presenter thread too (--framegen async)
 	float mouseDx = 0, mouseDy = 0;
 
 	// Vulkan core
@@ -453,6 +571,32 @@ private:
 	uint64_t calDev = 0, calMono = 0, calAt = 0;
 
 	std::vector<Row> rows;
+	std::map<uint64_t, size_t> idRow;   // --framegen: present id -> row (ids are not row index + 1 once frames are dropped)
+
+	// --framegen. The async shape runs a presenter thread that owns the queue, the command pool, the
+	// frame slots, the acquire semaphores, the rows and every acquire/present on the swapchain for the whole run, so
+	// Vulkan's external synchronisation holds without a lock around the queue: the render thread never touches them.
+	// It only calls vkLatencySleepNV / vkSetLatencyMarkerNV (not externally synchronised) on the swapchain.
+	// The two cases where the render thread has to touch the queue or the swapchain (recreation, shutdown) stop the
+	// presenter first: it parks in fgPark() (recreation) or is joined (shutdown) before vkDeviceWaitIdle or any destroy.
+	// The burst shape has no extra thread.
+	std::thread fgThread;
+	std::mutex fgMu;
+	std::condition_variable fgCv;
+	FgFrame fgSlot;                       // the mailbox: one frame
+	bool fgFull = false;                  // guarded by fgMu, as are the next three
+	bool fgPauseReq = false;
+	bool fgParked = false;
+	bool fgExited = false;
+	std::atomic<bool> fgStop{ false };    // finish the frame in hand, take no new one, exit
+	std::atomic<bool> fgFailed{ false };
+	Fatal fgError{ "", 0 };
+	std::atomic<uint64_t> fgDropped{ 0 };  // rendered frames overwritten in the mailbox
+	uint64_t fgDropSeen = 0;               // fgDropped as of the last row (presenter, or render thread in burst)
+	std::vector<uint64_t> fgIntervals;     // recent hand-off intervals (render thread)
+	size_t fgIntervalPos = 0;
+	uint64_t fgLastHandoff = 0;
+	uint64_t fgLastPresentNs = 0;          // presenter: end of the previous present call
 
 	// ---- setup
 	void initSdl();
@@ -474,7 +618,23 @@ private:
 	// ---- per frame
 	void pumpEvents();
 	void sleepUntil(uint64_t target);
-	void recordFrame(Slot &s, uint32_t imageIndex, uint64_t frame);
+	void recordFrame(Slot &s, uint32_t imageIndex, uint64_t frame, uint32_t genKind = 0);
+	void latencyMarker(uint64_t presentId, VkLatencyMarkerNV m);
+	bool presentImage(Row &row, uint64_t patternFrame, uint32_t genKind);
+	// --framegen
+	uint64_t fgDeltaNs(uint64_t handoff);
+	bool fgPresent(const FgFrame &f, uint32_t pos);
+	uint64_t fgOobId = 0;   // --framegen-oob: the rendered frame's id for the present under way (set by fgPresent)
+	bool fgHandoff(const FgFrame &f);
+	void fgBurst(const FgFrame &f);
+	void fgWaitUntil(uint64_t target);
+	void fgParkLocked(std::unique_lock<std::mutex> &lk);
+	void fgPark();
+	void fgPause();
+	void fgResume();
+	void presenterMain();
+	void stopPresenter(bool rethrow);
+	Row *rowForPresentId(uint64_t id);
 	void harvest(Slot &s);
 	void recalibrateGpuClock(bool force);
 	uint64_t gpuToMono(uint64_t ticks);
@@ -1013,7 +1173,8 @@ void App::createFrameObjects()
 	cpci.queueFamilyIndex = queueFamily;
 	VK_CHECK(vkCreateCommandPool(device, &cpci, nullptr, &cmdPool));
 
-	slots.resize(std::max(1u, opt.frameLatency));
+	// --framegen: --frame-latency counts rendered frames, each of which is M presents
+	slots.resize(std::max(1u, opt.frameLatency) * std::max(1u, opt.framegen));
 	for (auto &s : slots) {
 		VkCommandBufferAllocateInfo ai{ VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO };
 		ai.commandPool = cmdPool;
@@ -1367,6 +1528,15 @@ bool App::createSwapchain()
 // complete on a destroyed swapchain are marked abandoned (not an anomaly).
 void App::recreateSwapchain()
 {
+	// --framegen async: the presenter thread owns the queue and the swapchain; it is parked while they are replaced.
+	struct Resume
+	{
+		App *app;
+		bool paused;
+		~Resume() { if (paused) app->fgResume(); }
+	} resume{ this, fgThread.joinable() };
+	if (resume.paused)
+		fgPause();
 	at("vkDeviceWaitIdle(recreate)");
 	VK_CHECK(vkDeviceWaitIdle(device));
 	if (swapUsesTiming && swapchain) {
@@ -1427,6 +1597,14 @@ uint64_t App::toMono(VkTimeDomainKHR domain, uint64_t domainId, VkPresentStageFl
 	return 0;
 }
 
+Row *App::rowForPresentId(uint64_t id)
+{
+	if (!opt.framegen)
+		return id <= rows.size() ? &rows[id - 1] : nullptr;
+	auto it = idRow.find(id);
+	return it == idRow.end() ? nullptr : &rows[it->second];
+}
+
 void App::pollTiming(bool drain)
 {
 	(void)drain;
@@ -1463,11 +1641,12 @@ void App::pollTiming(bool drain)
 		const auto &rep = reports[i];
 		const auto &st = stageTimes[i];
 		timingReports++;
-		if (!rep.presentId || rep.presentId > rows.size()) {
+		Row *rowp = rep.presentId ? rowForPresentId(rep.presentId) : nullptr;
+		if (!rowp) {
 			anomaly("unknown-id", "report for present id %llu, only %zu presents made", (unsigned long long)rep.presentId, rows.size());
 			continue;
 		}
-		Row &row = rows[rep.presentId - 1];
+		Row &row = *rowp;
 		if (row.timing == Row::Reported) {
 			anomaly("duplicate", "present id %llu reported twice", (unsigned long long)rep.presentId);
 			continue;
@@ -1520,7 +1699,8 @@ void App::pollTiming(bool drain)
 // Frame recording / GPU timestamps
 // ---------------------------------------------------------------------------------------
 
-void App::recordFrame(Slot &s, uint32_t imageIndex, uint64_t frame)
+// genKind != 0 (--framegen): a generated image, a plain clear colour per kind and none of the GPU load.
+void App::recordFrame(Slot &s, uint32_t imageIndex, uint64_t frame, uint32_t genKind)
 {
 	VkCommandBuffer cb = s.cmd;
 	VK_CHECK(vkResetCommandBuffer(cb, 0));
@@ -1543,7 +1723,7 @@ void App::recordFrame(Slot &s, uint32_t imageIndex, uint64_t frame)
 	vkCmdPipelineBarrier2(cb, &dep);
 	vkCmdWriteTimestamp2(cb, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, s.queries, 0);
 
-	if (loadIters) {
+	if (loadIters && !genKind) {
 		vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, loadPipeline);
 		vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, loadLayout, 0, 1, &loadSet, 0, nullptr);
 		vkCmdPushConstants(cb, loadLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(loadIters), &loadIters);
@@ -1573,7 +1753,11 @@ void App::recordFrame(Slot &s, uint32_t imageIndex, uint64_t frame)
 	VkRenderingAttachmentInfo att{ VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO };
 	att.imageView = views[imageIndex];
 	att.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-	att.loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+	att.loadOp = genKind ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+	if (genKind) {
+		const float v = float(genKind) / float(std::max(1u, opt.framegen));
+		att.clearValue.color = { { 0.05f + 0.9f * v, 0.1f, 0.7f - 0.6f * v, 1.0f } };
+	}
 	att.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
 	VkRenderingInfo ri{ VK_STRUCTURE_TYPE_RENDERING_INFO };
 	ri.renderArea = { { 0, 0 }, extent };
@@ -1581,21 +1765,24 @@ void App::recordFrame(Slot &s, uint32_t imageIndex, uint64_t frame)
 	ri.colorAttachmentCount = 1;
 	ri.pColorAttachments = &att;
 	vkCmdBeginRendering(cb, &ri);
-	vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, gfxPipeline);
-	VkViewport vp{ 0, 0, float(extent.width), float(extent.height), 0, 1 };
-	VkRect2D sc{ { 0, 0 }, extent };
-	vkCmdSetViewport(cb, 0, 1, &vp);
-	vkCmdSetScissor(cb, 0, 1, &sc);
-	GfxPush pc{};
-	pc.res[0] = float(extent.width);
-	pc.res[1] = float(extent.height);
-	pc.offset[0] = mouseDx;
-	pc.offset[1] = mouseDy;
-	pc.frame = uint32_t(frame);
-	pc.mode = shaderMode;
-	pc.time = float(double(frame) * 0.016);
-	vkCmdPushConstants(cb, gfxLayout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(pc), &pc);
-	vkCmdDraw(cb, 3, 1, 0, 0);
+	if (!genKind) {
+		vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, gfxPipeline);
+		VkViewport vp{ 0, 0, float(extent.width), float(extent.height), 0, 1 };
+		VkRect2D sc{ { 0, 0 }, extent };
+		vkCmdSetViewport(cb, 0, 1, &vp);
+		vkCmdSetScissor(cb, 0, 1, &sc);
+		GfxPush pc{};
+		pc.res[0] = float(extent.width);
+		pc.res[1] = float(extent.height);
+		// The mouse offset is written by the render thread: --framegen (never --input-reactive) does not read it.
+		pc.offset[0] = opt.framegen ? 0.0f : mouseDx;
+		pc.offset[1] = opt.framegen ? 0.0f : mouseDy;
+		pc.frame = uint32_t(frame);
+		pc.mode = shaderMode;
+		pc.time = float(double(frame) * 0.016);
+		vkCmdPushConstants(cb, gfxLayout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(pc), &pc);
+		vkCmdDraw(cb, 3, 1, 0, 0);
+	}
 	vkCmdEndRendering(cb);
 
 	VkImageMemoryBarrier2 toPresent = toColor;
@@ -1663,6 +1850,381 @@ void App::waitForPresentDistance(uint64_t presentId)
 		fatal(kExitVulkan, "%s failed: VkResult %d", v1 ? "vkWaitForPresentKHR" : "vkWaitForPresent2KHR", int(r));
 }
 
+void App::latencyMarker(uint64_t presentId, VkLatencyMarkerNV m)
+{
+	if (!opt.ll2 || !presentId)
+		return;
+	VkSetLatencyMarkerInfoNV mi{ VK_STRUCTURE_TYPE_SET_LATENCY_MARKER_INFO_NV };
+	mi.presentID = presentId;
+	mi.marker = m;
+	pfnSetLatencyMarker(device, swapchain, &mi);
+}
+
+// Steps 4 and 5 of a frame: acquire an image, record and submit its commands, present it and log the row.
+// genKind != 0 is a generated present (--framegen). Returns false when nothing was presented (no image yet, or
+// the swapchain is out of date); the caller retries. The row is pushed even when the present call itself failed.
+bool App::presentImage(Row &row, uint64_t patternFrame, uint32_t genKind)
+{
+	if (!swapchain || images.empty())
+		return false;
+	const size_t rowIndex = rows.size();
+	Slot &s = slots[rowIndex % slots.size()];
+	at("vkWaitForFences(frame slot)");
+	VK_CHECK(vkWaitForFences(device, 1, &s.fence, VK_TRUE, UINT64_MAX));
+	harvest(s);
+	uint32_t imageIndex = 0;
+	at("vkAcquireNextImageKHR");
+	VkResult ar = vkAcquireNextImageKHR(device, swapchain, 1'000'000'000ull, s.acquire, VK_NULL_HANDLE, &imageIndex);
+	if (ar == VK_TIMEOUT || ar == VK_NOT_READY)
+		return false;
+	if (ar == VK_ERROR_OUT_OF_DATE_KHR) {
+		needRecreate = true;
+		return false;
+	}
+	if (ar < 0)
+		fatal(kExitVulkan, "vkAcquireNextImageKHR failed: VkResult %d", int(ar));
+	if (ar == VK_SUBOPTIMAL_KHR)
+		needRecreate = true; // still usable this frame; recreate afterwards
+
+	recordFrame(s, imageIndex, patternFrame, genKind);
+	VK_CHECK(vkResetFences(device, 1, &s.fence));
+	VkSemaphoreSubmitInfo wait{ VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO };
+	wait.semaphore = s.acquire;
+	wait.stageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
+	VkSemaphoreSubmitInfo signal{ VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO };
+	signal.semaphore = renderDone[imageIndex];
+	signal.stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+	VkCommandBufferSubmitInfo cbi{ VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO };
+	cbi.commandBuffer = s.cmd;
+	VkSubmitInfo2 si{ VK_STRUCTURE_TYPE_SUBMIT_INFO_2 };
+	si.waitSemaphoreInfoCount = 1;
+	si.pWaitSemaphoreInfos = &wait;
+	si.commandBufferInfoCount = 1;
+	si.pCommandBufferInfos = &cbi;
+	si.signalSemaphoreInfoCount = 1;
+	si.pSignalSemaphoreInfos = &signal;
+	// Latency markers belong to the rendered frame: never sent for a generated present.
+	const uint64_t markId = genKind ? 0 : row.presentId;
+	latencyMarker(markId, VK_LATENCY_MARKER_RENDERSUBMIT_START_NV);
+	VK_CHECK(vkQueueSubmit2(queue, 1, &si, s.fence));
+	latencyMarker(markId, VK_LATENCY_MARKER_RENDERSUBMIT_END_NV);
+	s.frame = int64_t(rowIndex);
+
+	// 5. present
+	uint64_t presentIdValue = row.presentId;
+	VkPresentId2KHR pid{ VK_STRUCTURE_TYPE_PRESENT_ID_2_KHR };
+	pid.swapchainCount = 1;
+	pid.pPresentIds = &presentIdValue;
+	VkPresentIdKHR pid1{ VK_STRUCTURE_TYPE_PRESENT_ID_KHR };
+	pid1.swapchainCount = 1;
+	pid1.pPresentIds = &presentIdValue;
+	VkPresentTimingInfoEXT pti{ VK_STRUCTURE_TYPE_PRESENT_TIMING_INFO_EXT };
+	pti.timeDomainId = timingDomainId;
+	pti.presentStageQueries = timingStage;
+	VkPresentTimingsInfoEXT ptis{ VK_STRUCTURE_TYPE_PRESENT_TIMINGS_INFO_EXT };
+	ptis.swapchainCount = 1;
+	ptis.pTimingInfos = &pti;
+	VkPresentInfoKHR pi{ VK_STRUCTURE_TYPE_PRESENT_INFO_KHR };
+	pi.waitSemaphoreCount = 1;
+	pi.pWaitSemaphores = &renderDone[imageIndex];
+	pi.swapchainCount = 1;
+	pi.pSwapchains = &swapchain;
+	pi.pImageIndices = &imageIndex;
+	const void *pn = nullptr;
+	if (swapUsesTiming) { ptis.pNext = pn; pn = &ptis; }
+	// A present without an id (--framegen default) chains neither id struct, like FidelityFX's generated presents.
+	if (row.presentId) {
+		if (hasPresentId2) { pid.pNext = pn; pn = &pid; }
+		else if (hasPresentId1) { pid1.pNext = pn; pn = &pid1; }
+	}
+	pi.pNext = pn;
+
+	if (!swapchainFirstId)
+		swapchainFirstId = row.presentId;
+	at("vkQueuePresentKHR");
+	latencyMarker(markId, VK_LATENCY_MARKER_PRESENT_START_NV);
+	latencyMarker(fgOobId, VK_LATENCY_MARKER_OUT_OF_BAND_PRESENT_START_NV);
+	// The counter is bumped before and after the call: overlapping calls would interleave their numbers.
+	row.seqEnter = g_presentSeq.fetch_add(1) + 1;
+	row.tid = threadId();
+	row.presentPre = monotonicNs();
+	VkResult pr = vkQueuePresentKHR(queue, &pi);
+	row.presentPost = monotonicNs();
+	row.seqExit = g_presentSeq.fetch_add(1) + 1;
+	latencyMarker(fgOobId, VK_LATENCY_MARKER_OUT_OF_BAND_PRESENT_END_NV);
+	latencyMarker(markId, VK_LATENCY_MARKER_PRESENT_END_NV);
+	row.presentResult = int32_t(pr);
+	bool presented = pr >= 0;
+	row.timing = (presented && swapUsesTiming) ? Row::Pending : Row::None;
+	if (pr == VK_ERROR_PRESENT_TIMING_QUEUE_FULL_EXT) {
+		// Handled like DXVK 3.1 (dxvk_presenter.cpp): no retry, because the rejected present has already
+		// executed its semaphore waits; double the queue size and recreate the swapchain. The frame is lost.
+		queueFull++;
+		uint64_t outstanding = 0;
+		for (const auto &r : rows)
+			outstanding += r.timing == Row::Pending;
+		if (outstanding < timingQueueSize)
+			queueFullSpurious++;
+		if (queueFull == 1 || outstanding < timingQueueSize)
+			printf("[vk_truth] present id %llu rejected (timing queue full, %llu of %u requests outstanding): "
+			       "doubling the queue and recreating the swapchain\n",
+			       (unsigned long long)row.presentId, (unsigned long long)outstanding, timingQueueSize);
+		timingQueueSize = std::min(timingQueueSize * 2, kMaxTimingQueue);
+		needRecreate = true;
+	}
+	rows.push_back(row);
+	if (opt.framegen && row.presentId)
+		idRow[row.presentId] = rowIndex;
+
+	if (pr == VK_SUBOPTIMAL_KHR || pr == VK_ERROR_OUT_OF_DATE_KHR)
+		needRecreate = true;
+	else if (pr < 0 && pr != VK_ERROR_PRESENT_TIMING_QUEUE_FULL_EXT)
+		fatal(kExitVulkan, "vkQueuePresentKHR failed: VkResult %d", int(pr));
+	return true;
+}
+
+// ---------------------------------------------------------------------------------------
+// Frame generation (--framegen)
+// ---------------------------------------------------------------------------------------
+
+// Spacing of the M presents of a frame, as FidelityFX's FrameInterpolationSwapchainVK computes it:
+// presentQpcDelta = 0.5 x average game-present interval - 0.1 x variance - 0.1 ms safety, with 0.5 generalised to 1/M.
+// The average is over the last 16 hand-offs; the "variance" term is their standard deviation (it must be a time
+// to be subtracted from one). Render thread only. 0 until a second frame gives a first interval.
+uint64_t App::fgDeltaNs(uint64_t handoff)
+{
+	constexpr size_t kWindow = 16;
+	if (fgLastHandoff) {
+		uint64_t iv = handoff - fgLastHandoff;
+		if (fgIntervals.size() < kWindow) fgIntervals.push_back(iv);
+		else fgIntervals[fgIntervalPos++ % kWindow] = iv;
+	}
+	fgLastHandoff = handoff;
+	if (fgIntervals.empty())
+		return 0;
+	double mean = 0, var = 0;
+	for (uint64_t v : fgIntervals) mean += double(v);
+	mean /= double(fgIntervals.size());
+	for (uint64_t v : fgIntervals) var += (double(v) - mean) * (double(v) - mean);
+	var /= double(fgIntervals.size());
+	double delta = mean / double(opt.framegen) - 0.1 * std::sqrt(var) - 100'000.0;
+	return delta > 0 ? uint64_t(delta) : 0;
+}
+
+// One present of a frame's group: pos 0..M-2 are the generated frames (kind 1..M-1), pos M-1 is the real one.
+// Returns false when nothing was presented; the caller retries. Called by the presenter thread (async)
+// or the render thread (burst), never both.
+bool App::fgPresent(const FgFrame &f, uint32_t pos)
+{
+	const uint32_t m = opt.framegen;
+	const bool real = pos == m - 1;
+	Row row;
+	row.frame = rows.size();
+	row.kind = real ? 0 : pos + 1;
+	row.realFrame = f.realFrame;
+	row.sleepStart = f.sleepStart;
+	row.sleepEnd = f.sleepEnd;
+	row.cpuStart = f.cpuStart;
+	row.cpuEnd = f.cpuEnd;
+	row.handoffNs = f.handoff;
+	// Ids increase with the call order (m per rendered frame) and stay id-less unless the test asked for them;
+	// the latency markers of --ll2 name the real frame by the id of its real present.
+	const uint64_t id = f.realFrame * m + pos + 1;
+	const bool chain = opt.appPresentId || opt.appTiming || (opt.ll2 && real);
+	row.presentId = chain ? id : 0;
+	const uint64_t dropped = fgDropped.load();
+	row.droppedBefore = dropped - fgDropSeen;
+
+	// Only when every present carries an id: waiting for an id that was never presented would not return (v2).
+	if ((swapUsesWait2 || swapUsesWait1) && (opt.appPresentId || opt.appTiming) && row.presentId &&
+	    row.presentId > uint64_t(opt.frameLatency) * m)
+		waitForPresentDistance(row.presentId - uint64_t(opt.frameLatency) * m);
+	// The id the render thread's markers gave this rendered frame: the one of its real present.
+	fgOobId = opt.fgOob ? (f.realFrame + 1) * m : 0;
+	if (!presentImage(row, f.realFrame, row.kind))
+		return false;
+	fgDropSeen = dropped;
+	fgLastPresentNs = rows.back().presentPost;
+	at("loop");
+	pollTiming(false);
+	return true;
+}
+
+// burst shape: the render thread issues the M presents itself, back to back.
+void App::fgBurst(const FgFrame &f)
+{
+	for (uint32_t pos = 0; pos < opt.framegen; pos++) {
+		while (!quit && !fgPresent(f, pos)) {
+			pumpEvents();
+			if (needRecreate && !minimized)
+				recreateSwapchain();
+			if (images.empty())
+				SDL_WaitEventTimeout(nullptr, 20);
+		}
+		if (quit)
+			return;
+	}
+}
+
+// async shape: puts the frame in the mailbox. drop overwrites a frame still waiting there, block waits for the slot.
+// Returns false if the app is quitting or the presenter failed.
+bool App::fgHandoff(const FgFrame &frame)
+{
+	FgFrame f = frame;
+	std::unique_lock<std::mutex> lk(fgMu);
+	while (fgFull && opt.fgHandoff == "block" && !fgExited) {
+		at("framegen hand-off (mailbox full)");
+		fgCv.wait_for(lk, std::chrono::milliseconds(5), [&] { return !fgFull || fgExited; });
+		if (fgFull && !fgExited) {
+			// The presenter may be waiting for a swapchain recreation that only this thread can do.
+			lk.unlock();
+			pumpEvents();
+			if (quit || fgFailed)
+				return false;
+			if (needRecreate && !minimized)
+				recreateSwapchain();
+			lk.lock();
+		}
+	}
+	f.handoff = monotonicNs();
+	f.deltaNs = fgDeltaNs(f.handoff);
+	if (fgFull)
+		fgDropped++;   // the frame in the slot was never presented
+	fgSlot = f;
+	fgFull = true;
+	lk.unlock();
+	fgCv.notify_all();
+	return !fgFailed;
+}
+
+// Sleeps to an absolute CLOCK_MONOTONIC time like sleepUntil, but touches no SDL (presenter thread) and gives up on a stop request.
+void App::fgWaitUntil(uint64_t target)
+{
+	constexpr uint64_t kSpinNs = 300'000;
+	for (;;) {
+		uint64_t now = monotonicNs();
+		if (now >= target || fgStop.load())
+			return;
+		if (target - now > kSpinNs) {
+			uint64_t until = std::min(target - kSpinNs, now + 20'000'000);
+			timespec ts{};
+			ts.tv_sec = time_t(until / 1'000'000'000ull);
+			ts.tv_nsec = long(until % 1'000'000'000ull);
+			clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &ts, nullptr);
+		}
+	}
+}
+
+// Presenter side of fgPause(): says it is parked and waits until released. fgMu held.
+void App::fgParkLocked(std::unique_lock<std::mutex> &lk)
+{
+	fgParked = true;
+	fgCv.notify_all();
+	fgCv.wait(lk, [&] { return !fgPauseReq; });
+	fgParked = false;
+}
+
+void App::fgPark()
+{
+	std::unique_lock<std::mutex> lk(fgMu);
+	if (fgPauseReq)
+		fgParkLocked(lk);
+}
+
+// Render thread: returns once the presenter is between presents, holding no queue or swapchain call, and stays parked
+// until fgResume(). The presenter may be inside a driver call (acquire waits up to 1 s), so this can take a moment.
+void App::fgPause()
+{
+	std::unique_lock<std::mutex> lk(fgMu);
+	fgPauseReq = true;
+	fgCv.notify_all();
+	at("framegen: waiting for the presenter to park");
+	fgCv.wait(lk, [&] { return fgParked || fgExited; });
+}
+
+void App::fgResume()
+{
+	{
+		std::lock_guard<std::mutex> lk(fgMu);
+		fgPauseReq = false;
+	}
+	fgCv.notify_all();
+}
+
+// The presenter thread (async shape): takes frames from the mailbox and presents each as M presents, the generated
+// ones first and the real one last, at least deltaNs apart (FidelityFX's presentQpcDelta).
+void App::presenterMain()
+{
+	t_watchSlot = 1;
+	// The kernel keeps 15 characters (pthread_setname_np fails with ERANGE for a longer name).
+	pthread_setname_np(pthread_self(), opt.fgThreadName.substr(0, 15).c_str());
+	try {
+		for (;;) {
+			FgFrame f;
+			{
+				std::unique_lock<std::mutex> lk(fgMu);
+				idle();   // waiting for a frame is not a stall
+				for (;;) {
+					if (fgPauseReq) { fgParkLocked(lk); continue; }
+					if (fgStop.load()) goto done;
+					if (fgFull) break;
+					fgCv.wait(lk);
+				}
+				f = fgSlot;
+				fgFull = false;
+			}
+			fgCv.notify_all();   // a render thread blocked in --framegen-handoff block
+			for (uint32_t pos = 0; pos < opt.framegen; pos++) {
+				if (fgLastPresentNs && f.deltaNs) {
+					at("framegen pacing wait");
+					fgWaitUntil(fgLastPresentNs + f.deltaNs);
+				}
+				// A stop request does not cut a group short (the pacing wait ends at once): a real frame whose
+				// generated presents were made gets its real present too. It gives up only when nothing can be presented.
+				for (;;) {
+					fgPark();
+					// needRecreate: only the render thread can recreate; do not acquire from the old swapchain meanwhile
+					if (!needRecreate.load() && !minimized.load() && fgPresent(f, pos))
+						break;
+					if (fgStop.load())
+						goto done;
+					idle();
+					timespec ts{ 0, 1'000'000 };
+					nanosleep(&ts, nullptr);
+				}
+			}
+		}
+	} catch (const Fatal &e) {
+		fgError = e;
+		fgFailed = true;
+	}
+done:
+	idle();   // the render thread joins and drains next; a stale "where" must not trip the watchdog
+	{
+		std::lock_guard<std::mutex> lk(fgMu);
+		fgExited = true;
+	}
+	fgCv.notify_all();
+}
+
+// Stops the presenter after the frame it is presenting (or at once if it is idle) and joins it. Must run
+// before vkDeviceWaitIdle and any destroy so no present can follow the swapchain's destruction.
+void App::stopPresenter(bool rethrow)
+{
+	if (fgThread.joinable()) {
+		fgStop = true;
+		{
+			std::lock_guard<std::mutex> lk(fgMu);
+			fgPauseReq = false;
+		}
+		fgCv.notify_all();
+		at("framegen: joining the presenter");
+		fgThread.join();
+	}
+	if (rethrow && fgFailed)
+		throw fgError;
+}
+
 // ---------------------------------------------------------------------------------------
 // Output
 // ---------------------------------------------------------------------------------------
@@ -1677,13 +2239,20 @@ void App::writeLog()
 		return;
 	}
 	fprintf(f, "frame,present_id,sleep_start_ns,sleep_end_ns,cpu_start_ns,cpu_end_ns,present_pre_ns,present_post_ns,"
-	           "gpu_begin_ns,gpu_end_ns,timing_stage,timing_ns,present_result\n");
-	for (auto &r : rows)
-		fprintf(f, "%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%u,%llu,%d\n", (unsigned long long)r.frame,
+	           "gpu_begin_ns,gpu_end_ns,timing_stage,timing_ns,present_result");
+	// --framegen: one row per vkQueuePresentKHR call, frame = running present index; the extra columns come last.
+	fprintf(f, opt.framegen ? ",kind,real_frame,present_seq_enter,present_seq_exit,present_tid,handoff_ns,dropped_before\n" : "\n");
+	for (auto &r : rows) {
+		fprintf(f, "%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%u,%llu,%d", (unsigned long long)r.frame,
 		        (unsigned long long)r.presentId, (unsigned long long)r.sleepStart, (unsigned long long)r.sleepEnd,
 		        (unsigned long long)r.cpuStart, (unsigned long long)r.cpuEnd, (unsigned long long)r.presentPre,
 		        (unsigned long long)r.presentPost, (unsigned long long)r.gpuBegin, (unsigned long long)r.gpuEnd,
 		        r.stage, (unsigned long long)r.stageTime, int(r.presentResult));
+		if (opt.framegen)
+			fprintf(f, ",%u,%llu,%llu,%llu,%u,%llu,%llu", r.kind, (unsigned long long)r.realFrame, (unsigned long long)r.seqEnter,
+			        (unsigned long long)r.seqExit, r.tid, (unsigned long long)r.handoffNs, (unsigned long long)r.droppedBefore);
+		fputc('\n', f);
+	}
 	fclose(f);
 	printf("[vk_truth] wrote %zu rows to %s\n", rows.size(), opt.logPath.c_str());
 }
@@ -1721,6 +2290,32 @@ void App::summary(double wallSeconds)
 		}
 		printf("[vk_truth]   avg cpu work %.3f ms, avg gpu work %.3f ms\n", cpu / double(n), gn ? gpu / double(gn) : 0.0);
 	}
+	if (opt.framegen) {
+		// rows are presents; the rendered frames are the kind-0 rows
+		auto interval = [&](const char *what, bool realOnly) {
+			std::vector<double> iv;
+			uint64_t prev = 0;
+			for (auto &r : rows) {
+				if (realOnly && r.kind) continue;
+				if (prev) iv.push_back(double(r.presentPre - prev) / 1e6);
+				prev = r.presentPre;
+			}
+			if (iv.empty()) return;
+			double sum = 0;
+			for (double v : iv) sum += v;
+			std::sort(iv.begin(), iv.end());
+			double avg = sum / double(iv.size());
+			printf("[vk_truth]   %s: avg %.3f ms (%.2f fps), median %.3f, min %.3f, max %.3f\n", what, avg, 1000.0 / avg,
+			       iv[iv.size() / 2], iv.front(), iv.back());
+		};
+		uint64_t real = 0;
+		for (auto &r : rows) real += r.kind == 0;
+		printf("[vk_truth]   framegen: x%u %s%s, rendered frames presented=%llu dropped=%llu\n", opt.framegen, opt.fgShape.c_str(),
+		       opt.fgShape == "async" ? (", handoff " + opt.fgHandoff).c_str() : "", (unsigned long long)real,
+		       (unsigned long long)fgDropped.load());
+		interval("real-frame interval", true);
+		interval("output interval", false);
+	}
 	if (opt.appTiming) {
 		uint64_t requested = 0, reported = 0, abandoned = 0;
 		for (auto &r : rows) {
@@ -1748,6 +2343,7 @@ void App::summary(double wallSeconds)
 
 void App::cleanup()
 {
+	stopPresenter(false);   // also on an error path: nothing may present once the swapchain is destroyed
 	if (device) {
 		at("cleanup");
 		vkDeviceWaitIdle(device);
@@ -1874,9 +2470,11 @@ int App::run()
 	at("loop");
 	const uint64_t tStart = monotonicNs();
 	uint64_t frame = 0;
+	if (opt.framegen && opt.fgShape == "async")
+		fgThread = std::thread(&App::presenterMain, this);
 	while (!quit) {
 		pumpEvents();
-		if (quit)
+		if (quit || fgFailed)
 			break;
 		uint64_t now = monotonicNs();
 		if (opt.frames && frame >= opt.frames)
@@ -1910,7 +2508,9 @@ int App::run()
 
 		Row row;
 		row.frame = frame;
-		row.presentId = chainIds ? frame + 1 : 0;
+		// --framegen: only --ll2's markers use this id (the real present of frame n is present number (n+1)*M);
+		// the ids the presents themselves carry are chosen in fgPresent.
+		row.presentId = opt.framegen ? (opt.ll2 ? (frame + 1) * opt.framegen : 0) : (chainIds ? frame + 1 : 0);
 
 		// 0. Reflex (NV_low_latency2): the driver releases the frame through a timeline semaphore, before the frame
 		//    samples input (counted as sleep: the frame's CPU work starts after it).
@@ -1951,8 +2551,9 @@ int App::run()
 		if (quit)
 			break;
 
-		// 2. keep at most frameLatency presents outstanding (DXVK-style)
-		if ((swapUsesWait2 || swapUsesWait1) && row.presentId > opt.frameLatency)
+		// 2. keep at most frameLatency presents outstanding (DXVK-style). --framegen: fgPresent does it per present
+		//    (this id names the real present only, and the wait counters belong to the presenting thread).
+		if (!opt.framegen && (swapUsesWait2 || swapUsesWait1) && row.presentId > opt.frameLatency)
 			waitForPresentDistance(row.presentId - opt.frameLatency);
 
 		// 3. CPU work
@@ -1973,107 +2574,28 @@ int App::run()
 		row.cpuEnd = monotonicNs();
 		marker(VK_LATENCY_MARKER_SIMULATION_END_NV);
 
-		// 4. acquire + submit
-		Slot &s = slots[frame % slots.size()];
-		at("vkWaitForFences(frame slot)");
-		VK_CHECK(vkWaitForFences(device, 1, &s.fence, VK_TRUE, UINT64_MAX));
-		harvest(s);
-		uint32_t imageIndex = 0;
-		at("vkAcquireNextImageKHR");
-		VkResult ar = vkAcquireNextImageKHR(device, swapchain, 1'000'000'000ull, s.acquire, VK_NULL_HANDLE, &imageIndex);
-		if (ar == VK_TIMEOUT || ar == VK_NOT_READY)
-			continue; // no image yet (window hidden or the driver is throttling); the watchdog catches real stalls
-		if (ar == VK_ERROR_OUT_OF_DATE_KHR) {
-			needRecreate = true;
+		// 4. acquire + submit, 5. present
+		if (opt.framegen) {
+			FgFrame f;
+			f.realFrame = frame;
+			f.sleepStart = row.sleepStart;
+			f.sleepEnd = row.sleepEnd;
+			f.cpuStart = row.cpuStart;
+			f.cpuEnd = row.cpuEnd;
+			if (opt.fgShape == "burst") {
+				fgBurst(f);
+			} else if (!fgHandoff(f)) {
+				break; // quit while waiting for the presenter
+			}
+			frame++;
+			at("loop");
 			continue;
 		}
-		if (ar < 0)
-			fatal(kExitVulkan, "vkAcquireNextImageKHR failed: VkResult %d", int(ar));
-		if (ar == VK_SUBOPTIMAL_KHR)
-			needRecreate = true; // still usable this frame; recreate afterwards
-
-		recordFrame(s, imageIndex, frame);
-		VK_CHECK(vkResetFences(device, 1, &s.fence));
-		VkSemaphoreSubmitInfo wait{ VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO };
-		wait.semaphore = s.acquire;
-		wait.stageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
-		VkSemaphoreSubmitInfo signal{ VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO };
-		signal.semaphore = renderDone[imageIndex];
-		signal.stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
-		VkCommandBufferSubmitInfo cbi{ VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO };
-		cbi.commandBuffer = s.cmd;
-		VkSubmitInfo2 si{ VK_STRUCTURE_TYPE_SUBMIT_INFO_2 };
-		si.waitSemaphoreInfoCount = 1;
-		si.pWaitSemaphoreInfos = &wait;
-		si.commandBufferInfoCount = 1;
-		si.pCommandBufferInfos = &cbi;
-		si.signalSemaphoreInfoCount = 1;
-		si.pSignalSemaphoreInfos = &signal;
-		marker(VK_LATENCY_MARKER_RENDERSUBMIT_START_NV);
-		VK_CHECK(vkQueueSubmit2(queue, 1, &si, s.fence));
-		marker(VK_LATENCY_MARKER_RENDERSUBMIT_END_NV);
-		s.frame = int64_t(frame);
-
-		// 5. present
-		uint64_t presentIdValue = row.presentId;
-		VkPresentId2KHR pid{ VK_STRUCTURE_TYPE_PRESENT_ID_2_KHR };
-		pid.swapchainCount = 1;
-		pid.pPresentIds = &presentIdValue;
-		VkPresentIdKHR pid1{ VK_STRUCTURE_TYPE_PRESENT_ID_KHR };
-		pid1.swapchainCount = 1;
-		pid1.pPresentIds = &presentIdValue;
-		VkPresentTimingInfoEXT pti{ VK_STRUCTURE_TYPE_PRESENT_TIMING_INFO_EXT };
-		pti.timeDomainId = timingDomainId;
-		pti.presentStageQueries = timingStage;
-		VkPresentTimingsInfoEXT ptis{ VK_STRUCTURE_TYPE_PRESENT_TIMINGS_INFO_EXT };
-		ptis.swapchainCount = 1;
-		ptis.pTimingInfos = &pti;
-		VkPresentInfoKHR pi{ VK_STRUCTURE_TYPE_PRESENT_INFO_KHR };
-		pi.waitSemaphoreCount = 1;
-		pi.pWaitSemaphores = &renderDone[imageIndex];
-		pi.swapchainCount = 1;
-		pi.pSwapchains = &swapchain;
-		pi.pImageIndices = &imageIndex;
-		const void *pn = nullptr;
-		if (swapUsesTiming) { ptis.pNext = pn; pn = &ptis; }
-		if (hasPresentId2) { pid.pNext = pn; pn = &pid; }
-		else if (hasPresentId1) { pid1.pNext = pn; pn = &pid1; }
-		pi.pNext = pn;
-
-		if (!swapchainFirstId)
-			swapchainFirstId = row.presentId;
-		at("vkQueuePresentKHR");
-		marker(VK_LATENCY_MARKER_PRESENT_START_NV);
-		row.presentPre = monotonicNs();
-		VkResult pr = vkQueuePresentKHR(queue, &pi);
-		row.presentPost = monotonicNs();
-		marker(VK_LATENCY_MARKER_PRESENT_END_NV);
-		row.presentResult = int32_t(pr);
-		bool presented = pr >= 0;
-		row.timing = (presented && swapUsesTiming) ? Row::Pending : Row::None;
-		if (pr == VK_ERROR_PRESENT_TIMING_QUEUE_FULL_EXT) {
-			// Handled like DXVK 3.1 (dxvk_presenter.cpp): no retry, because the rejected present has already
-			// executed its semaphore waits; double the queue size and recreate the swapchain. The frame is lost.
-			queueFull++;
-			uint64_t outstanding = 0;
-			for (const auto &r : rows)
-				outstanding += r.timing == Row::Pending;
-			if (outstanding < timingQueueSize)
-				queueFullSpurious++;
-			if (queueFull == 1 || outstanding < timingQueueSize)
-				printf("[vk_truth] present id %llu rejected (timing queue full, %llu of %u requests outstanding): "
-				       "doubling the queue and recreating the swapchain\n",
-				       (unsigned long long)row.presentId, (unsigned long long)outstanding, timingQueueSize);
-			timingQueueSize = std::min(timingQueueSize * 2, kMaxTimingQueue);
-			needRecreate = true;
+		if (!presentImage(row, frame, 0)) {
+			// no image yet (window hidden or the driver is throttling) or out of date; the watchdog catches real stalls
+			continue;
 		}
-		rows.push_back(row);
 		frame++;
-
-		if (pr == VK_SUBOPTIMAL_KHR || pr == VK_ERROR_OUT_OF_DATE_KHR)
-			needRecreate = true;
-		else if (pr < 0 && pr != VK_ERROR_PRESENT_TIMING_QUEUE_FULL_EXT)
-			fatal(kExitVulkan, "vkQueuePresentKHR failed: VkResult %d", int(pr));
 
 		// 6. poll present timing every frame, as DXVK does
 		at("loop");
@@ -2082,7 +2604,9 @@ int App::run()
 
 	const uint64_t tEnd = monotonicNs();
 
-	// Finish: GPU idle, last timestamps, and give the driver time to report the final presents.
+	// Finish: the presenter first (no present may follow), then GPU idle, last timestamps, and give the driver time
+	// to report the final presents.
+	stopPresenter(true);
 	at("vkDeviceWaitIdle(exit)");
 	if (device)
 		vkDeviceWaitIdle(device);

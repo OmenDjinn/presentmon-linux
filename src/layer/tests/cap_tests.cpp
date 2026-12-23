@@ -35,14 +35,16 @@ struct EnvGuard
 {
 	explicit EnvGuard(std::initializer_list<std::pair<const char *, const char *>> vars)
 	{
-		for (const char *n : {"PRESENTMON_FPS_CAP", "PRESENTMON_CAP_PLACEMENT", "PRESENTMON_CAP_REFLEX"})
+		for (const char *n : {"PRESENTMON_FPS_CAP", "PRESENTMON_CAP_PLACEMENT", "PRESENTMON_CAP_REFLEX", "PRESENTMON_CAP_FG",
+		                      "PRESENTMON_CAP_FG_LAYOUT", "PRESENTMON_CAP_COMPOSITOR_GAP_US"})
 			unsetenv(n);
 		for (auto &[n, v] : vars)
 			setenv(n, v, 1);
 	}
 	~EnvGuard()
 	{
-		for (const char *n : {"PRESENTMON_FPS_CAP", "PRESENTMON_CAP_PLACEMENT", "PRESENTMON_CAP_REFLEX"})
+		for (const char *n : {"PRESENTMON_FPS_CAP", "PRESENTMON_CAP_PLACEMENT", "PRESENTMON_CAP_REFLEX", "PRESENTMON_CAP_FG",
+		                      "PRESENTMON_CAP_FG_LAYOUT", "PRESENTMON_CAP_COMPOSITOR_GAP_US"})
 			unsetenv(n);
 	}
 };
@@ -63,6 +65,99 @@ TEST(CapRuntime, ParseCapValue)
 	EXPECT_EQ(mode, uint32_t(pml::CapMode::Off));
 	for (const char *bad : {"", "fast", "0.5", "141fps", "1e9", "-5"})
 		EXPECT_FALSE(CapRuntime::parseCapValue(bad, &mode, &milli)) << bad;
+}
+
+TEST(CapRuntime, ParseFgMultiplier)
+{
+	uint32_t m = 9;
+	EXPECT_TRUE(CapRuntime::parseFgMultiplier("auto", &m));
+	EXPECT_EQ(m, 0u);
+	EXPECT_TRUE(CapRuntime::parseFgMultiplier("off", &m));
+	EXPECT_EQ(m, 1u);
+	EXPECT_TRUE(CapRuntime::parseFgMultiplier("Auto", &m));   // any case, as the placement and the CLI
+	EXPECT_EQ(m, 0u);
+	EXPECT_TRUE(CapRuntime::parseFgMultiplier("OFF", &m));
+	EXPECT_EQ(m, 1u);
+	EXPECT_TRUE(CapRuntime::parseFgMultiplier("1", &m));
+	EXPECT_EQ(m, 1u);
+	EXPECT_TRUE(CapRuntime::parseFgMultiplier("2x", &m));
+	EXPECT_EQ(m, 2u);
+	EXPECT_TRUE(CapRuntime::parseFgMultiplier("6", &m));
+	EXPECT_EQ(m, pml::kCapMaxFgMultiplier);
+	m = 9;
+	for (const char *bad : {"", "0", "7", "x", "2.5", "22", "2xx", "-2", " 2"})
+	{
+		EXPECT_FALSE(CapRuntime::parseFgMultiplier(bad, &m)) << bad;
+		EXPECT_EQ(m, 9u) << bad << ": a rejected value leaves the output alone";
+	}
+}
+
+TEST(CapRuntime, FgLayoutFromEnvironment)
+{
+	uint32_t layout = 99;
+	EXPECT_TRUE(CapRuntime::parseFgLayout("auto", &layout));
+	EXPECT_EQ(layout, uint32_t(pml::CapFgLayout::Auto));
+	EXPECT_TRUE(CapRuntime::parseFgLayout("above", &layout));
+	EXPECT_EQ(layout, uint32_t(pml::CapFgLayout::Above));
+	EXPECT_TRUE(CapRuntime::parseFgLayout("below-sync", &layout));
+	EXPECT_EQ(layout, uint32_t(pml::CapFgLayout::BelowSync));
+	EXPECT_TRUE(CapRuntime::parseFgLayout("below-async", &layout));
+	EXPECT_EQ(layout, uint32_t(pml::CapFgLayout::BelowAsync));
+	EXPECT_TRUE(CapRuntime::parseFgLayout("Above", &layout));   // any case, as the placement and the CLI
+	EXPECT_EQ(layout, uint32_t(pml::CapFgLayout::Above));
+	for (const char *bad : {"", "below", "above ", "async", "1"})
+		EXPECT_FALSE(CapRuntime::parseFgLayout(bad, &layout)) << bad;
+	EXPECT_FALSE(CapRuntime::parseFgLayout(nullptr, &layout));
+	{
+		EnvGuard env({{"PRESENTMON_FPS_CAP", "120"}, {"PRESENTMON_CAP_FG", "2"}, {"PRESENTMON_CAP_FG_LAYOUT", "above"}});
+		EXPECT_EQ(CapRuntime::controlFromEnvironment().fgLayout, uint32_t(pml::CapFgLayout::Above));
+		CapRuntime rt([] { return std::vector<pml::DrmOutput>(); }, false);
+		const CapDecision d = rt.decide(nullptr, 0, 0);
+		EXPECT_EQ(d.fgLayout, uint32_t(pml::CapFgLayout::Above));
+		EXPECT_EQ(d.fgMultiplier, 2u) << "the layout bits leave the multiplier alone";
+		EXPECT_TRUE(d.allowReflex);
+		EXPECT_DOUBLE_EQ(d.fps, 120.0);
+	}
+	{
+		EnvGuard env({{"PRESENTMON_FPS_CAP", "120"}, {"PRESENTMON_CAP_FG", "6"}, {"PRESENTMON_CAP_FG_LAYOUT", "below-async"},
+		              {"PRESENTMON_CAP_REFLEX", "0"}});
+		CapRuntime rt([] { return std::vector<pml::DrmOutput>(); }, false);
+		const CapDecision d = rt.decide(nullptr, 0, 0);
+		EXPECT_EQ(d.fgLayout, uint32_t(pml::CapFgLayout::BelowAsync));
+		EXPECT_EQ(d.fgMultiplier, 6u);
+		EXPECT_FALSE(d.allowReflex);
+	}
+	{
+		EnvGuard env({{"PRESENTMON_FPS_CAP", "120"}, {"PRESENTMON_CAP_FG_LAYOUT", "sideways"}});
+		EXPECT_EQ(CapRuntime::controlFromEnvironment().fgLayout, 0u) << "not a layout: automatic";
+	}
+}
+
+TEST(CapRuntime, FgMultiplierFromEnvironment)
+{
+	{
+		EnvGuard env({{"PRESENTMON_FPS_CAP", "120"}, {"PRESENTMON_CAP_FG", "3"}, {"PRESENTMON_CAP_REFLEX", "0"}});
+		EXPECT_EQ(CapRuntime::controlFromEnvironment().fgMultiplier, 3u);
+		CapRuntime rt(nullptr, false);
+		const CapDecision d = rt.decide(nullptr, 0, 0);
+		EXPECT_EQ(d.fps, 120.0) << "the cap stays the presented rate: the multiplier is applied where frames are paced";
+		EXPECT_EQ(d.fgMultiplier, 3u);
+		EXPECT_FALSE(d.allowReflex) << "the multiplier does not disturb the flags";
+		EXPECT_EQ(d.placement, uint32_t(pml::CapPlacement::Late));
+	}
+	{
+		EnvGuard env({{"PRESENTMON_FPS_CAP", "120"}, {"PRESENTMON_CAP_FG", "9"}});
+		EXPECT_EQ(CapRuntime::controlFromEnvironment().fgMultiplier, 0u) << "not a multiplier: automatic";
+		CapRuntime rt(nullptr, false);
+		EXPECT_EQ(rt.decide(nullptr, 0, 0).fgMultiplier, 0u);
+	}
+	{
+		EnvGuard env({{"PRESENTMON_FPS_CAP", "120"}});
+		CapRuntime rt(nullptr, false);
+		const CapDecision d = rt.decide(nullptr, 0, 0);
+		EXPECT_EQ(d.fgMultiplier, 0u) << "unset: automatic";
+		EXPECT_TRUE(d.allowReflex);
+	}
 }
 
 TEST(CapRuntime, Environment)
@@ -239,6 +334,19 @@ TEST(CapRuntime, SegmentSettingsWinOnceWritten)
 	CapDecision d = rt.decide(seg.get(), 0, 0);
 	EXPECT_EQ(d.fps, 57.5);
 	EXPECT_EQ(d.placement, uint32_t(pml::CapPlacement::Early));
+	EXPECT_EQ(d.fgMultiplier, 0u);
+	c.fgMultiplier = 4;
+	pml::writeCapControl(*seg, c);
+	d = rt.decide(seg.get(), 0, 0);
+	EXPECT_EQ(d.fgMultiplier, 4u) << "frame generation multiplier from the segment";
+	EXPECT_EQ(d.fps, 57.5);
+	EXPECT_EQ(d.placement, uint32_t(pml::CapPlacement::Early));
+	c.fgMultiplier = 77;
+	pml::writeCapControl(*seg, c);
+	EXPECT_EQ(rt.decide(seg.get(), 0, 0).fgMultiplier, 0u) << "out of range: automatic";
+	c.fgMultiplier = 0;
+	pml::writeCapControl(*seg, c);
+	d = rt.decide(seg.get(), 0, 0);
 	c.mode = uint32_t(pml::CapMode::Off);
 	pml::writeCapControl(*seg, c);
 	EXPECT_EQ(rt.decide(seg.get(), 0, 0).fps, 0.0);
@@ -339,4 +447,49 @@ TEST(CapRuntime, ForkedChildStartsClean)
 	}
 	stop = true;
 	busy.join();
+}
+
+TEST(CapRuntime, CompositorGap)
+{
+	{
+		EnvGuard env({{"PRESENTMON_FPS_CAP", "144"}, {"PRESENTMON_CAP_COMPOSITOR_GAP_US", "700"}});
+		EXPECT_EQ(CapRuntime::controlFromEnvironment().compositorGapUs, 700u);
+		CapRuntime rt(nullptr, false);
+		EXPECT_EQ(rt.decide(nullptr, 0, 0).compositorGapUs, 700u);
+	}
+	{
+		EnvGuard env({{"PRESENTMON_FPS_CAP", "144"}, {"PRESENTMON_CAP_COMPOSITOR_GAP_US", "99999"}});
+		CapRuntime rt(nullptr, false);
+		EXPECT_EQ(rt.decide(nullptr, 0, 0).compositorGapUs, kMaxCompositorGapUs) << "bounded";
+	}
+}
+
+TEST(CapRuntime, PlacementNames)
+{
+	// RivaTuner's names and the older late/early, any case; anything else is refused (the environment then keeps
+	// async, with a warning).
+	uint32_t p = 99;
+	const std::pair<const char *, pml::CapPlacement> names[] = {
+	    {"async", pml::CapPlacement::Late},  {"late", pml::CapPlacement::Late},
+	    {"back", pml::CapPlacement::Back},   {"Back", pml::CapPlacement::Back},
+	    {"front", pml::CapPlacement::Early}, {"Early", pml::CapPlacement::Early},
+	    {"predictive", pml::CapPlacement::Predictive}};
+	for (const auto &[text, want] : names)
+	{
+		EXPECT_TRUE(CapRuntime::parsePlacement(text, &p)) << text;
+		EXPECT_EQ(p, uint32_t(want)) << text;
+	}
+	for (const char *bad : {"", "middle", "front-edge", "predict"})
+		EXPECT_FALSE(CapRuntime::parsePlacement(bad, &p)) << bad;
+	EXPECT_FALSE(CapRuntime::parsePlacement(nullptr, &p));
+	{
+		EnvGuard env({{"PRESENTMON_FPS_CAP", "141"}, {"PRESENTMON_CAP_PLACEMENT", "predictive"}});
+		EXPECT_EQ(CapRuntime::controlFromEnvironment().placement, uint32_t(pml::CapPlacement::Predictive));
+		CapRuntime rt(nullptr, false);
+		EXPECT_EQ(rt.decide(nullptr, 0, 0).placement, uint32_t(pml::CapPlacement::Predictive));
+	}
+	{
+		EnvGuard env({{"PRESENTMON_FPS_CAP", "141"}, {"PRESENTMON_CAP_PLACEMENT", "sideways"}});
+		EXPECT_EQ(CapRuntime::controlFromEnvironment().placement, uint32_t(pml::CapPlacement::Late));
+	}
 }

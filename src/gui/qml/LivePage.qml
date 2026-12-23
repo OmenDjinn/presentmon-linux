@@ -346,6 +346,10 @@ Kirigami.Page {
                             fps: page.current ? page.current.capFps : 0
                             placement: page.current ? page.current.capPlacement : 0
                             reflex: page.current ? page.current.capReflex : true
+                            fg: page.current ? page.current.capFg : 0
+                            fgLayout: page.current ? page.current.capFgLayout : 0
+                            fgStatus: page.current ? page.current.capFgStatus : ""
+                            fgNotApplied: page.current ? page.current.capFgNotApplied : false
                             effective: page.current ? page.current.capEffective : 0
                             method: page.current ? page.current.capMethod : 0
                             waitMs: page.current ? page.current.capWaitMs : 0

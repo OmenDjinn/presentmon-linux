@@ -147,9 +147,11 @@ struct alignas(8) FrameRecord
 
 	// CPU side
 	// The app's view of its present call, like PresentMon's on Windows where a limiter inside Present() counts as
-	// time in Present(): a frame cap wait of the layer is inside [presentStartNs, presentEndNs] (capWaitNs says
-	// how long; early placement also moves the driver's present, and so the screen time, by that much).
-	uint64_t presentStartNs;    // when the app's vkQueuePresentKHR call entered the layer
+	// time in Present(): a back edge frame cap wait of the layer (late placement, after the driver's present) is
+	// inside [presentStartNs, presentEndNs]. A front edge wait (early and predictive placement, before the driver's
+	// present) comes before presentStartNs, as RivaTuner's front edge wait comes before Present() for PresentMon on
+	// Windows: the present intervals are then the spacing the frames leave with. capWaitNs says how long either was.
+	uint64_t presentStartNs;    // when the app's vkQueuePresentKHR call entered the layer, or a front edge wait ended
 	uint64_t presentEndNs;      // when the driver's vkQueuePresentKHR returned, or the layer's late cap wait ended
 	uint32_t threadId;          // gettid() of the presenting thread
 	int32_t presentResult;      // VkResult returned to the app
@@ -194,7 +196,9 @@ struct alignas(8) FrameRecord
 	uint64_t pipelineCompileSummedNs;  // sum of compile intervals
 
 	// Frame cap (src/layer/frame_limiter.hpp): time the layer held this present inside the application's
-	// vkQueuePresentKHR call, included in presentEndNs (late placement) or before the driver call (early).
+	// vkQueuePresentKHR call: after the driver call, included in presentEndNs (late placement), before
+	// presentStartNs (early), or both (predictive); a hold on the app's frame thread since the previous present
+	// counts here too.
 	uint64_t capWaitNs;
 
 	uint64_t reserved[7];
@@ -254,12 +258,39 @@ enum class CapMode : uint32_t
 	Auto = 2,       // just under the VRR maximum of the output with VRR on (min with fpsMilli when set)
 };
 
-// Where the present-side limiter waits (CapControl::placement).
+// Where the cap waits (CapControl::placement). The names in brackets are RivaTuner Statistics Server's for the same
+// idea (its author, Unwinder): async and back edge sync wait right after Present() and put the frames' starts on an
+// even cadence; front edge sync waits right before Present() and puts the presents on it.
 enum class CapPlacement : uint32_t
 {
-	Late = 0,       // after the driver's present returned: the next frame starts later (lowest latency; MangoHud's default)
-	Early = 1,      // before the driver call: the finished frame waits (most even present spacing, more latency)
+	Late = 0,       // [async, RivaTuner's default] after the driver's present returned: the next frame starts later
+	                // (lowest latency; MangoHud's default). Uneven CPU work per frame shows in the present intervals.
+	                // After a frame later than its slot the cadence carries on from it.
+	Early = 1,      // [front edge sync] before the driver call: the finished frame waits (even present intervals,
+	                // about a frame more latency)
+	Predictive = 2, // front edge sync, plus the next frame starts as late as its slot allows (EdgePredictor,
+	                // src/layer/frame_limiter.hpp): even present intervals with latency near async when the work per
+	                // frame is steady
+	Back = 3,       // [back edge sync] as Late, on a fixed clock: a frame later than its slot waits for the next tick
+	                // (the ticks it missed are skipped), so frames keep starting on one phase, at up to an interval
+	                // more after a hitch (older layers read it as Late)
 };
+
+// Largest CapControl::fgMultiplier (DLSS multi frame generation goes up to 6 presented frames per rendered one).
+inline constexpr uint32_t kCapMaxFgMultiplier = 6;
+
+// Where the layer sits relative to the frame generator (CapControl::fgLayout). Auto lets the layer find out; the other
+// values are for setups it cannot see (no Reflex calls to count game frames with).
+enum class CapFgLayout : uint32_t
+{
+	Auto = 0,
+	Above = 1,          // the generator is below the layer (NVIDIA Smooth Motion, lsfg-vk loaded after it): the layer
+	                    // sees one present per game frame and may wait in it
+	BelowSync = 2,      // the generator is above the layer and presents its frames back to back on the game's thread
+	BelowAsync = 3,     // the generator is above the layer and presents from a thread of its own (FSR 3 frame
+	                    // generation): the layer never waits in a present
+};
+inline constexpr uint32_t kCapMaxFgLayout = 3;
 
 // CapControl::flags
 enum CapFlag : uint32_t
@@ -271,12 +302,16 @@ enum CapFlag : uint32_t
 enum class CapMethod : uint32_t
 {
 	None = 0,           // no cap in force
-	PresentLate = 1,
+	PresentLate = 1,    // after the driver's present (async or back edge: CapControl::placement says which)
 	PresentEarly = 2,
 	Reflex = 3,         // through the app's VK_NV_low_latency2 minimumIntervalUs (the wait is the game's own sleep)
-	FrameThread = 4,    // late placement, held on the app's frame-pacing thread (in its vkWaitForPresentKHR/2KHR, or
+	FrameThread = 4,    // async / back edge, held on the app's frame-pacing thread (in its vkWaitForPresentKHR/2KHR, or
 	                    // its per-frame vkGetPastPresentationTimingEXT poll): where DXVK's and vkd3d-proton's own
 	                    // limiters wait before they release the game thread
+	Predictive = 5,     // predictive placement: front edge wait before the driver's present, the next frame's start
+	                    // delayed after the driver's present
+	PredictiveFrameThread = 6,  // predictive placement, the next frame's start delayed on the app's frame-pacing
+	                            // thread (as FrameThread)
 };
 
 // Frame cap control, in the control area. Readers (CLI, GUI) write the first half and bump `generation`;
@@ -292,7 +327,17 @@ struct alignas(8) CapControl
 	uint32_t fpsMilli;          // cap in 1/1000 fps (Fixed), upper bound for Auto (0 = none)
 	uint32_t placement;         // CapPlacement
 	uint32_t flags;             // CapFlag bits
-	uint32_t reservedIn[3];
+	uint32_t fgMultiplier;      // frame generation: presented frames per rendered frame. 0 = automatic (what the
+	                            // layer detects, 1 when it cannot tell), 1 = none, 2..kCapMaxFgMultiplier = set
+	                            // by the user. The cap is the presented rate: rendered frames are paced at
+	                            // cap / multiplier. Layers older than this field leave it unread (0 before).
+	uint32_t fgLayout;          // CapFgLayout (0 before this field existed)
+	// Compositor gap (experimental): after each capped present, the layer holds the app's next queue submissions
+	// until this long after the driver's present returned (0 = off), so the compositor's own GPU work for the frame
+	// just presented does not queue behind the next frame (src/layer/layer.cpp, holdForCompositor). Not used
+	// while frame generation leaves no hold possible (several presents per game frame, or presents from a thread
+	// of the generator's: the hold would sit between a game frame's presents). Older layers ignore it.
+	uint32_t compositorGapUs;
 
 	// Written by the layer.
 	uint32_t available;         // 1: the layer implements frame caps
@@ -340,7 +385,9 @@ struct alignas(64) SegmentHeader
 	uint64_t droppedRecords;        // records the layer could not produce (e.g. lost bookkeeping)
 	uint32_t state;                 // SegmentState
 	uint32_t swapchainHighWater;    // number of swapchain slots used so far
-	uint64_t reservedLive[4];
+	uint64_t fgStatus;              // frame generation state of the cap (pml/fg_status.hpp), written by the layer with
+	                                // the cap status; 0 = none (cap off, or a layer older than this field)
+	uint64_t reservedLive[3];
 
 	// Control area, written by readers.
 	alignas(64) OverlayControl overlay;
@@ -367,6 +414,7 @@ static_assert(sizeof(FrameRecord) == 320);
 static_assert(sizeof(SwapchainInfo) == 152);
 static_assert(sizeof(OverlayControl) == 64);
 static_assert(sizeof(CapControl) == 64);
+static_assert(offsetof(CapControl, fgMultiplier) == 20 && offsetof(CapControl, compositorGapUs) == 28);
 static_assert(sizeof(SwapchainSlot) == 160);
 static_assert(sizeof(RingSlot) == 328);
 static_assert(offsetof(SegmentHeader, writeSeq) % 64 == 0);

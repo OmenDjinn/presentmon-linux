@@ -5,6 +5,7 @@
 #include "options.hpp"
 
 #include <pml/clock.hpp>
+#include <pml/fg_status.hpp>
 #include <pml/metrics/adapter.hpp>
 #include <pml/process_info.hpp>
 
@@ -253,7 +254,16 @@ int runList(const std::vector<std::string> &args)
 		            engine.empty() ? "-" : engine.c_str(), layerVersion.empty() ? "?" : layerVersion.c_str(),
 		            h.layerBits, state, age);
 		std::printf("    overlay: %s\n", describeOverlay(pml::readOverlayControl(seg)).c_str());
-		std::printf("    cap: %s\n", describeCap(pml::readCapControl(seg)).c_str());
+		// The frame generation state after the cap text. A multiplier set by hand is in that text already ("fg 2x",
+		// "fg off"): then only what the layer adds to it ("2x seen"). With the cap off there is no such state: the
+		// layer clears it with its next frame, and what is still there until then belongs to the cap before.
+		const pml::CapControl capCtl = pml::readCapControl(seg);
+		const std::string cap = describeCap(capCtl);
+		const std::string fg = capCtl.mode == uint32_t(pml::CapMode::Off)
+		                           ? std::string()
+		                           : pml::describeFgShort(pml::decodeFgStatus(pml::readFgStatus(seg)),
+		                                                  capCtl.fgMultiplier != 0);
+		std::printf("    cap: %s%s\n", cap.c_str(), fg.c_str());
 		std::printf("    segment: %s, ring %u records, written %llu, lost-by-layer %llu\n", f.name.c_str(),
 		            h.ringCapacity, static_cast<unsigned long long>(pml::atomicLoad(h.writeSeq)),
 		            static_cast<unsigned long long>(pml::atomicLoad(h.droppedRecords)));

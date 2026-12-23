@@ -9,6 +9,7 @@
 //   * nothing is hidden from the application, no extra queue work, no waits;
 //   * the application's pNext chains are never written (PresentChain / DeviceFeatureChain copy);
 //   * every internal failure degrades to a pass-through of the original call.
+#include "fg_detect.hpp"
 #include "frame_cap.hpp"
 #include "frame_limiter.hpp"
 #include "gpu_timer.hpp"
@@ -20,6 +21,7 @@
 #include "vk_dispatch.hpp"
 
 #include "pml/clock.hpp"
+#include "pml/fg_status.hpp"
 #include "pml/process_info.hpp"
 #include "pml/shm.hpp"
 
@@ -31,6 +33,7 @@
 #include <memory>
 #include <new>
 #include <mutex>
+#include <pthread.h>
 #include <string>
 #include <unistd.h>
 #include <unordered_map>
@@ -92,6 +95,12 @@ struct SwapchainState
 	// Frame cap (frame_limiter.hpp). Presents to one swapchain are externally synchronized, so the limiter
 	// needs no lock; it exists once a cap was in force on this swapchain.
 	std::unique_ptr<FrameLimiter> limiter;
+	// Predictive edge sync (EdgePredictor, frame_limiter.hpp): present path only (externally synchronized).
+	struct Predictive
+	{
+		EdgePredictor predictor;
+		double meanDelayNs = 0;       // the frame-start delays after the present, averaged as LimiterStats::meanWaitNs
+	} predictive;
 	// VK_NV_low_latency2 (Reflex) state of this swapchain: the app's own sleep mode, the cap interval the layer
 	// merged into it, and when the app last called vkLatencySleepNV.
 	struct LowLatency
@@ -105,6 +114,7 @@ struct SwapchainState
 		uint64_t retryAfterNs = 0;           // the layer's last vkSetLatencySleepModeNV failed: next try
 		bool failLogged = false;
 		std::atomic<uint64_t> lastSleepNs{0};   // the app's last successful vkLatencySleepNV
+		std::atomic<uint32_t> lastSleepTid{0};  // ... and the thread it came from
 		std::atomic<uint64_t> sleeps{0};
 	} lowLatency;
 	// Frame cap held on the app's frame-pacing thread (late placement). DXVK's and vkd3d-proton's frame thread waits
@@ -140,6 +150,12 @@ struct SwapchainState
 		std::atomic<uint64_t> lastPollNs{0};       // the app's last present-timing poll from another thread
 		std::atomic<uint32_t> pollStreak{0};       // ... and how many came in a row
 		std::atomic<uint64_t> pendingWaitNs{0};    // held since the last present (goes into the next record)
+		// Predictive placement: the hold delays the game's next frame to predictTargetNs (the next present deadline
+		// minus EdgePredictor's lead, published by the present path) instead of pacing on a grid of its own; the
+		// present-side front edge wait paces the presents.
+		std::atomic<uint32_t> predictive{0};
+		std::atomic<uint64_t> predictTargetNs{0};
+		std::atomic<uint32_t> clockSync{0};        // back edge placement: the hold's limiter keeps to its clock
 		std::atomic<uint64_t> meanWaitNs{0};       // limiter stats for the status
 		std::atomic<uint32_t> releaseP99Ns{0};
 		std::atomic<uint64_t> sleepFailures{0};
@@ -147,7 +163,24 @@ struct SwapchainState
 	uint32_t capLoggedKind = 0;
 	uint32_t capLoggedMethod = 0;   // last frame cap method / cap logged for this swapchain (present thread)
 	uint32_t capLoggedMilli = 0;
+	bool capLoggedClock = false;
 	bool capSleepFailLogged = false;
+	// Frame generation and the cap (fg_detect.hpp): presents per game frame, counted from the game's Reflex sleeps.
+	// Those come from another thread than the presents, hence the mutex. None of it is touched before a cap was set.
+	std::mutex fgMutex;
+	FgClassifier fg;                 // under fgMutex
+	GroupGate gate;                  // under fgMutex
+	uint64_t fgLastPresentNs = 0;    // present thread, as the rest
+	uint32_t fgUsedN = 1;            // the multiplier the cap last ran with
+	FgPaceProbe pace;                // under fgMutex: what the driver's Reflex interval spaces (frames or presents)
+	uint32_t fgPaceUs = 0;           // present thread: the Reflex interval the driver held for the cap at the last present
+	uint64_t fgSurface = 0;          // the swapchain's VkSurfaceKHR (DeviceState::fgCarryBySurface)
+	// Threads that presented to this swapchain and whether their name is a frame generator's presenter thread: the
+	// name is read once per thread, not under fgMutex.
+	struct { uint32_t tid = 0; bool generator = false; } fgThreads[4];
+	uint32_t fgThreadNext = 0;
+	uint64_t capLoggedFg = 0;        // the frame generation status last reported
+	std::string capLoggedFgNote;     // ... and what the log last said about it
 };
 
 struct DeviceState
@@ -163,7 +196,20 @@ struct DeviceState
 	std::unordered_map<VkQueue, uint32_t> queueFamilies;
 	std::unordered_map<uint64_t, std::shared_ptr<SwapchainState>> swapchains;
 	std::atomic<uint32_t> managedSwapchains{0};
+	// Compositor gap (CapControl::compositorGapUs): queue submissions wait until then (0: none).
+	std::atomic<uint64_t> submitHoldUntilNs{0};
 	std::unique_ptr<GpuTimer> gpu;    // GPU timestamps around submissions (null: unavailable or PRESENTMON_GPU=0)
+	// Presents per game frame counted on a swapchain that was destroyed (FgClassifier::carry), by its surface, for
+	// the next swapchain of that window: a resolution change must not make the cap count for 48 game frames again.
+	// (DXVK destroys the old swapchain before it creates the new one, so oldSwapchain alone does not find it.)
+	// What the last swapchain destroyed on a surface found out about frame generation, for the next one there.
+	struct FgCarry
+	{
+		uint64_t fg = 0;        // FgClassifier::carry (its age is inside)
+		FgPaceProbe pace;
+		uint64_t atNs = 0;      // when the swapchain went
+	};
+	std::unordered_map<uint64_t, FgCarry> fgCarryBySurface;   // under mutex
 };
 
 struct Globals
@@ -1032,6 +1078,36 @@ VKAPI_ATTR VkResult VKAPI_CALL hookCreateSwapchain(VkDevice device, const VkSwap
 		sw->counted = true;
 		dev->managedSwapchains.fetch_add(1);
 	}
+	// What the swapchain this one replaces counted: the one named by the app, else the last one destroyed on the
+	// same surface. Never another window's.
+	sw->fgSurface = uint64_t(pCreateInfo->surface);
+	uint64_t fgCarry = 0;
+	bool fgCarryFound = false;
+	if (pCreateInfo->oldSwapchain != VK_NULL_HANDLE)
+	{
+		if (auto old = findSwapchain(*dev, pCreateInfo->oldSwapchain))
+		{
+			std::lock_guard<std::mutex> lock(old->fgMutex);
+			fgCarry = old->fg.carry();
+			fgCarryFound = true;
+			sw->pace.reset(&old->pace);
+		}
+	}
+	{
+		std::lock_guard<std::mutex> lock(dev->mutex);
+		auto it = dev->fgCarryBySurface.find(sw->fgSurface);
+		if (it != dev->fgCarryBySurface.end())
+		{
+			if (!fgCarryFound)
+			{
+				fgCarry = it->second.fg;
+				if (pml::monotonicNs() - it->second.atNs <= FgPaceProbe::kCarryNs)
+					sw->pace.reset(&it->second.pace);
+			}
+			dev->fgCarryBySurface.erase(it);
+		}
+	}
+	sw->fg.reset(fgHintsFromEnvironment(), fgCarry, pml::monotonicNs());
 	{
 		std::lock_guard<std::mutex> lock(dev->mutex);
 		dev->swapchains[uint64_t(*pSwapchain)] = sw;
@@ -1056,6 +1132,21 @@ void teardownSwapchain(DeviceState &device, const std::shared_ptr<SwapchainState
 	{
 		sw->counted = false;
 		device.managedSwapchains.fetch_sub(1);
+	}
+	// For the next swapchain on this surface (hookCreateSwapchain).
+	if (sw->fgSurface)
+	{
+		DeviceState::FgCarry carry;
+		{
+			std::lock_guard<std::mutex> lock(sw->fgMutex);
+			carry.fg = sw->fg.carry();
+			carry.pace.reset(&sw->pace);
+		}
+		carry.atNs = pml::monotonicNs();
+		std::lock_guard<std::mutex> lock(device.mutex);
+		if (device.fgCarryBySurface.size() >= 16)
+			device.fgCarryBySurface.clear();   // surfaces come and go: their entries are only good for 5 s anyway
+		device.fgCarryBySurface[sw->fgSurface] = carry;
 	}
 
 	// A fork()ed child destroying its parent's swapchain must not write the parent's slot index into its own
@@ -1277,12 +1368,22 @@ struct CapPlan
 {
 	std::shared_ptr<SwapchainState> sw;  // whose cap state is used: the largest known swapchain of the present
 	FrameLimiter *limiter = nullptr;     // present-side wait (null: none)
-	bool early = false;
+	bool early = false;                  // the present-side wait is before the driver's present (front edge)
+	bool predictive = false;             // ... and the next frame's start is delayed to predictTargetNs
+	bool clockSync = false;              // back edge placement: the late wait or hold keeps to its clock
+	uint64_t predictTargetNs = 0;        // (after the driver's present, or on the held frame thread)
 	bool reflex = false;                 // the cap goes through the app's NV_low_latency2 interval
 	uint32_t appIntervalUs = 0;          // ... and the app's own minimumIntervalUs (the driver runs the longer one)
 	bool hold = false;                   // the cap holds the app's frame-pacing thread (SwapchainState::hold)
 	uint32_t holdKind = 0;               // SwapchainState::FrameHold::Kind
 	uint32_t driverIntervalUs = 0;       // Reflex: the minimumIntervalUs the driver holds (app's and the layer's)
+	uint32_t usedN = 1;                  // frame generation: presented frames per game frame; game frames run at cap / usedN
+	uint32_t paceN = 1;                  // ... and what the Reflex interval is multiplied by: usedN, or 1 where the driver
+	                                     // spaces the presents themselves (FgPaceProbe)
+	bool skipWait = false;               // ... and this present is not the last one of its game frame: no wait after it
+	bool notApplied = false;             // ... and there is no place to wait that holds no generated frame: no cap
+	bool submitGapOk = true;             // ... or no compositor gap: a hold of the submits could hold generated frames
+	pml::FgStatus fg;                    // ... as reported (valid while a cap is set)
 	bool active = false;                 // the cap code ran: report the status
 	CapDecision decision;
 	uint64_t earlyWaitNs = 0;
@@ -1321,15 +1422,98 @@ CapPlan planCap(DeviceState &dev, const VkPresentInfoKHR *info, uint64_t nowNs)
 	plan.active = true;
 	plan.decision = d;
 
+	// Frame generation (fg_detect.hpp). The cap is the presented rate: game frames are paced at cap / usedN, and a
+	// wait may only go where it holds no generated frame. Without frame generation fp says "as ever": usedN 1,
+	// every wait allowed.
+	FgPlan fp;
+	uint64_t baseNs = 0;      // the interval of game frames
+	bool clamped = false;
+	bool gateWait = false;    // fp.gate: this present is the last one of its game frame
+	bool presentPaced = false;   // the driver spaces every present by the Reflex interval, not the game's frames
+	// Is the presenting thread a frame generator's presenter thread? Asked once per thread.
+	const uint32_t presentTid = currentThread();
+	bool generatorThread = false;
+	{
+		bool known = false;
+		for (const auto &t : sw.fgThreads)
+			if (t.tid == presentTid)
+			{
+				generatorThread = t.generator;
+				known = true;
+			}
+		if (!known)
+		{
+			char name[16] = {};
+			generatorThread =
+			    pthread_getname_np(pthread_self(), name, sizeof(name)) == 0 && fgIsGeneratorThreadName(name);
+			sw.fgThreads[sw.fgThreadNext++ % std::size(sw.fgThreads)] = {presentTid, generatorThread};
+		}
+	}
+	{
+		std::lock_guard<std::mutex> lock(sw.fgMutex);
+		// The game's Reflex calls from before a cap was set are not counted (hookLatencySleep). The last one says that
+		// the game makes them: the count starts from it, and until its first window has ended no wait goes into a
+		// present (FgClassifier::untried_). Without this the first presents after a cap is switched on, or after the
+		// game starts with one, get the wait of a game without frame generation.
+		if (sw.fg.lastTickNs() == 0)
+		{
+			const uint64_t sleepNs = sw.lowLatency.lastSleepNs.load(std::memory_order_relaxed);
+			if (sleepNs != 0 && sleepNs <= nowNs && nowNs - sleepNs < uint64_t(kReflexRecentNs))
+				sw.fg.onTick(sleepNs, sw.lowLatency.lastSleepTid.load(std::memory_order_relaxed));
+		}
+		sw.fg.onPresent(nowNs, presentTid);
+		sw.fg.setGeneratorThread(generatorThread);
+		const FgVerdict verdict = sw.fg.verdict(nowNs);
+		if (d.fps > 0.0)
+			fp = planFg(verdict, d.fgMultiplier, d.fgLayout);
+		baseNs = fgIntervalNs(d.fps, fp.usedN, &clamped);
+		// Several presents per game frame at the layer: does the driver's Reflex interval space the game's frames or
+		// the presents? The probe judges the presents since the last one against the interval then in force.
+		const uint32_t countedS = verdict.ticksFresh ? verdict.s : 0;
+		sw.pace.onPresent(nowNs, sw.fgPaceUs, countedS);
+		presentPaced = d.fps > 0.0 && countedS >= 2 && sw.pace.pacing() == FgPacing::Presents;
+		// After a pause in the presents, or with another multiplier, the count of presents since the last Reflex
+		// sleep says nothing: no wait until the next sleep says where a game frame starts.
+		if (fp.usedN != sw.fgUsedN || nowNs - sw.fgLastPresentNs > std::max<uint64_t>(100'000'000, 3 * baseNs))
+			sw.gate.unsync();
+		sw.fgLastPresentNs = nowNs;
+		if (fp.gate)
+			gateWait = sw.gate.shouldWait(fp.presentsPerFrame, presentTid);
+	}
+	if (fp.usedN != sw.fgUsedN)
+	{
+		// Another multiplier is another interval: the present-side wait starts a new grid and a hold on the app's
+		// frame thread is judged afresh (not blocked: nothing says it stopped working).
+		sw.fgUsedN = fp.usedN;
+		sw.hold.windowStartNs = 0;
+		sw.hold.warmedUp = false;
+		if (sw.limiter)
+			sw.limiter->reset();
+	}
+	plan.usedN = fp.usedN;
+	plan.submitGapOk = fp.holdOk;
+
 	auto &ll = sw.lowLatency;
 	const uint64_t lastSleep = ll.lastSleepNs.load(std::memory_order_relaxed);
 	const bool reflexSeen = lastSleep != 0 && int64_t(nowNs - lastSleep) < kReflexRecentNs;
-	// Reflex only for late placement: early asks for evenly spaced presents, and a Reflex interval paces only the
-	// frames' starts (a game with uneven CPU work per frame still presents unevenly; docs/FINDINGS.md 6).
-	const bool earlyPlacement = d.placement == uint32_t(pml::CapPlacement::Early);
+	// Reflex only for async and back: front and predictive ask for evenly spaced presents, and a Reflex interval
+	// paces only the frames' starts (a game with uneven CPU work per frame still presents unevenly; FINDINGS 6).
+	// With several presents per game frame neither is possible (a wait before a present would sit between a game
+	// frame's presents, and the predictor measures one frame per present): async is used and the status says so.
+	// Back stays: its clock ticks once per game frame, after the frame's last present.
+	const bool frontAsked = d.placement == uint32_t(pml::CapPlacement::Early) ||
+	                        d.placement == uint32_t(pml::CapPlacement::Predictive);
+	const bool early = d.placement == uint32_t(pml::CapPlacement::Early) && fp.earlyOk;
+	const bool predictive = d.placement == uint32_t(pml::CapPlacement::Predictive) && fp.earlyOk;
+	const bool clockSync = d.placement == uint32_t(pml::CapPlacement::Back);   // else async (Late) and the others
 	const bool wantReflex =
-	    d.fps > 0.0 && d.allowReflex && !earlyPlacement && dev.dt.SetLatencySleepModeNV && reflexSeen;
-	const uint32_t wantUs = wantReflex ? capIntervalUs(d.fps) : 0;
+	    d.fps > 0.0 && d.allowReflex && !early && !predictive && dev.dt.SetLatencySleepModeNV && reflexSeen;
+	// The interval for the driver: one game frame's (usedN / cap), or one present's (1 / cap) where the driver spaces
+	// the presents themselves. With usedN / cap there the cap would be divided twice (DLSS frame generation at 3
+	// presents per game frame and a cap of 60 at 2x: 30 presented frames per second instead of 60, measured).
+	const uint32_t paceN = presentPaced ? 1 : fp.usedN;
+	const uint32_t baseUs = fgIntervalUs(d.fps, paceN);
+	const uint32_t wantUs = wantReflex ? baseUs : 0;
 	{
 		std::lock_guard<std::mutex> lock(ll.mutex);
 		if (wantUs != ll.capUs && nowNs >= ll.retryAfterNs)
@@ -1354,17 +1538,38 @@ CapPlan planCap(DeviceState &dev, const VkPresentInfoKHR *info, uint64_t nowNs)
 		// Reflex once the driver holds the cap's interval; also while a failed change left it an earlier cap's
 		// interval that alone caps at least as hard (a present-side wait on top would only add a second sleeper).
 		plan.reflex = wantReflex && ll.capUs == wantUs;
-		if (!plan.reflex && d.fps > 0.0 && ll.capUs != 0 && ll.capUs >= capIntervalUs(d.fps))
+		if (!plan.reflex && d.fps > 0.0 && ll.capUs != 0 && ll.capUs >= baseUs)
 			plan.reflex = true;
 		plan.appIntervalUs = ll.appSet && !ll.appNull ? ll.app.minimumIntervalUs : 0;
 		plan.driverIntervalUs = ll.capUs ? mergedIntervalUs(plan.appIntervalUs, ll.capUs) : plan.appIntervalUs;
 	}
+	plan.paceN = paceN;
+	sw.fgPaceUs = plan.reflex ? plan.driverIntervalUs : 0;
 
-	const uint64_t interval = (!plan.reflex && d.fps > 0.0) ? uint64_t(std::llround(1.0e9 / d.fps)) : 0;
-	const bool early = d.placement == uint32_t(pml::CapPlacement::Early);
+	// No interval, no wait: Reflex carries the cap, or frame generation leaves the present no place to wait at.
+	const uint64_t interval = (!plan.reflex && d.fps > 0.0 && fp.presentWaitOk) ? baseNs : 0;
+	if (d.fps > 0.0)
+	{
+		plan.fg = fp.status;
+		plan.fg.valid = true;
+		plan.fg.earlyForcedLate = frontAsked && !fp.earlyOk;
+		plan.fg.reflex = plan.reflex;
+		plan.fg.presentPaced = plan.reflex && presentPaced;
+		plan.fg.clamped = clamped && !plan.fg.presentPaced;   // (1 / cap is never above a second)
+		if (!plan.reflex && !fp.presentWaitOk)
+		{
+			// Only the game's Reflex sleep could have carried the cap and it does not: no cap rather than one that
+			// holds generated frames.
+			plan.notApplied = true;
+			plan.fg.notApplied = true;
+			plan.fg.why = fgNotAppliedWhy(fp.why, reflexSeen, d.allowReflex);
+		}
+	}
 	// Late placement holds the app's frame-pacing thread once it is seen pacing (SwapchainState::FrameHold): its
 	// present waits, else (not FIFO) its present-timing polls. In FIFO the poll hold is not used: DXVK holds a lock
 	// across that poll which its submit thread needs for FIFO presents (measured: 29 ms instead of 17, uneven rate).
+	// Predictive placement uses the same hold, as the delay of the game's next frame start (the present-side front
+	// edge wait paces the presents, so the hold has no grid of its own and no second pacer appears).
 	auto &h = sw.hold;
 	h.presentThread.store(currentThread(), std::memory_order_relaxed);
 	h.presents.fetch_add(1, std::memory_order_relaxed);
@@ -1382,7 +1587,7 @@ CapPlan planCap(DeviceState &dev, const VkPresentInfoKHR *info, uint64_t nowNs)
 		       int64_t(nowNs - last.load(std::memory_order_relaxed)) < recentNs;
 	};
 	uint32_t kind = SwapchainState::FrameHold::None;
-	if (interval && !early && nowNs >= h.blockedUntilNs)
+	if (interval && !early && fp.holdOk && nowNs >= h.blockedUntilNs)
 	{
 		if (steady(h.blockingStreak, h.lastBlockingNs))
 			kind = SwapchainState::FrameHold::PresentWait;
@@ -1431,15 +1636,31 @@ CapPlan planCap(DeviceState &dev, const VkPresentInfoKHR *info, uint64_t nowNs)
 	}
 	plan.hold = kind != SwapchainState::FrameHold::None;
 	plan.holdKind = kind;
+	plan.clockSync = clockSync && interval;
 	h.kind.store(kind, std::memory_order_relaxed);
+	h.predictive.store(plan.hold && predictive ? 1u : 0u, std::memory_order_relaxed);
+	h.clockSync.store(clockSync ? 1u : 0u, std::memory_order_relaxed);
 	h.intervalNs.store(plan.hold ? interval : 0, std::memory_order_relaxed);
-	if (interval && !plan.hold)
+	// Predictive placement not in force (another placement, no cap, Reflex, or frame generation took it back): what
+	// its predictor measured is stale by the time it is used again.
+	if (!predictive || !interval)
+	{
+		sw.predictive.predictor.reset();
+		h.predictTargetNs.store(0, std::memory_order_relaxed);
+	}
+	if (interval && (!plan.hold || predictive))
 	{
 		if (!sw.limiter)
 			sw.limiter = std::make_unique<FrameLimiter>(systemWaitClock());
 		sw.limiter->setInterval(interval);
+		sw.limiter->setClockSync(clockSync);
 		plan.limiter = sw.limiter.get();
-		plan.early = early;
+		plan.early = early || predictive;
+		plan.predictive = predictive;
+		plan.clockSync = clockSync;
+		// Generated frames presented on the game's thread: the limiter keeps its grid (async) or clock (back) of game
+		// frames, and only the last present of a game frame waits on it.
+		plan.skipWait = fp.gate && !gateWait;
 	}
 	else if (sw.limiter)
 	{
@@ -1462,9 +1683,22 @@ void noteStreak(std::atomic<uint64_t> &last, std::atomic<uint32_t> &streak, uint
 // The hold itself: the caller owns h.mutex.
 void holdLocked(SwapchainState::FrameHold &h, uint64_t interval)
 {
+	if (h.predictive.load(std::memory_order_relaxed))
+	{
+		// Predictive: delay the game's next frame to its release target (at most two intervals away: the frame a
+		// DXVK frame thread releases is presented two slots later; a stale target passes); the present-side front
+		// edge wait paces the presents.
+		const uint64_t waited =
+		    delayUntil(systemWaitClock(), h.predictTargetNs.load(std::memory_order_relaxed), 2 * interval);
+		h.pendingWaitNs.fetch_add(waited, std::memory_order_relaxed);
+		const double mean = double(h.meanWaitNs.load(std::memory_order_relaxed));
+		h.meanWaitNs.store(uint64_t(mean + (double(waited) - mean) / 64.0), std::memory_order_relaxed);
+		return;
+	}
 	if (!h.limiter)
 		h.limiter = std::make_unique<FrameLimiter>(systemWaitClock());
 	h.limiter->setInterval(interval);
+	h.limiter->setClockSync(h.clockSync.load(std::memory_order_relaxed) != 0);
 	const uint64_t waited = h.limiter->wait();
 	const LimiterStats st = h.limiter->stats();
 	h.pendingWaitNs.fetch_add(waited, std::memory_order_relaxed);
@@ -1527,9 +1761,58 @@ void holdTimingPoll(SwapchainState &sw)
 	holdLocked(h, interval);
 }
 
+// Before the driver's present: the present-side wait for early and predictive placement. Predictive also notes how
+// early this present arrived (its slack before the deadline) and publishes when the game's next frame should be
+// released: the next deadline minus the lead (EdgePredictor).
+void earlyCapWait(CapPlan &cap, uint64_t arrivalNs)
+{
+	// (skipWait: a present that is not the last of its game frame. Front and predictive are not used then, planCap.)
+	if (!cap.limiter || !cap.early || cap.skipWait)
+		return;
+	if (!cap.predictive)
+	{
+		cap.earlyWaitNs = cap.limiter->wait();
+		return;
+	}
+	SwapchainState &sw = *cap.sw;
+	EdgePredictor &predictor = sw.predictive.predictor;
+	const uint64_t interval = cap.limiter->interval();
+	if (const uint64_t deadline = cap.limiter->nextDeadline())
+	{
+		const uint64_t windows = predictor.windowsDone(), late = predictor.latePresents();
+		const int64_t slack = int64_t(deadline) - int64_t(arrivalNs);
+		predictor.add(slack, interval);
+		if (predictor.windowsDone() != windows || predictor.latePresents() != late)
+			PML_LOG(LogLevel::Debug, "frame cap: predictive lead %.3f ms (%s, slack %.3f ms; %llu late presents)",
+			        double(predictor.lead(interval)) / 1e6,
+			        predictor.windowsDone() != windows ? "window min" : "late present",
+			        double(predictor.windowsDone() != windows ? predictor.lastWindowMinNs() : slack) / 1e6,
+			        (unsigned long long)predictor.latePresents());
+	}
+	cap.earlyWaitNs = cap.limiter->wait();
+	const int64_t target = int64_t(cap.limiter->nextDeadline()) - predictor.lead(interval);
+	cap.predictTargetNs = cap.limiter->nextDeadline() && target > 0 ? uint64_t(target) : 0;
+	if (cap.hold)
+		sw.hold.predictTargetNs.store(cap.predictTargetNs, std::memory_order_relaxed);
+}
+
+// After the driver's present, inside the app's call (so the app's next frame starts later): late placement's wait,
+// or predictive placement's delay of the next frame (unless a hold on the app's frame thread does that).
 void lateCapWait(CapPlan &cap)
 {
-	if (cap.limiter && !cap.early && !cap.lateDone)
+	if (!cap.limiter || cap.lateDone || cap.skipWait)
+		return;
+	if (cap.predictive)
+	{
+		if (cap.hold)
+			return;
+		cap.lateDone = true;
+		SwapchainState::Predictive &p = cap.sw->predictive;
+		cap.lateWaitNs = delayUntil(systemWaitClock(), cap.predictTargetNs, 2 * cap.limiter->interval());
+		p.meanDelayNs += (double(cap.lateWaitNs) - p.meanDelayNs) / 64.0;
+		return;
+	}
+	if (!cap.early)
 	{
 		cap.lateDone = true;
 		cap.lateWaitNs = cap.limiter->wait();
@@ -1538,15 +1821,27 @@ void lateCapWait(CapPlan &cap)
 
 pml::CapMethod capMethod(const CapPlan &cap)
 {
-	if (cap.decision.fps <= 0.0)
+	if (cap.decision.fps <= 0.0 || cap.notApplied)
 		return pml::CapMethod::None;
 	if (cap.reflex)
 		return pml::CapMethod::Reflex;
+	if (cap.predictive && cap.limiter)
+		return cap.hold ? pml::CapMethod::PredictiveFrameThread : pml::CapMethod::Predictive;
 	if (cap.hold)
 		return pml::CapMethod::FrameThread;
 	if (cap.limiter)
 		return cap.early ? pml::CapMethod::PresentEarly : pml::CapMethod::PresentLate;
 	return pml::CapMethod::None;
+}
+
+// What the log says about frame generation next to the cap's line. Empty: nothing that changes what the cap does.
+std::string fgLogNote(const pml::FgStatus &s)
+{
+	if (!pml::fgStatusNotable(s))
+		return {};
+	if (s.notApplied)
+		return pml::fgNotAppliedReason(s) + " (frame generation: " + pml::describeFgStatus(s) + ")";
+	return pml::describeFgStatus(s);
 }
 
 void finishCap(CapPlan &cap, uint64_t nowNs)
@@ -1561,7 +1856,13 @@ void finishCap(CapPlan &cap, uint64_t nowNs)
 	const pml::CapMethod method = capMethod(cap);
 	LimiterStats stats;
 	if (cap.limiter)
+	{
 		stats = cap.limiter->stats();
+		// Predictive: the mean wait is the front edge wait plus the delay of the frame's start.
+		if (cap.predictive)
+			stats.meanWaitNs += cap.hold ? double(cap.sw->hold.meanWaitNs.load(std::memory_order_relaxed))
+			                             : cap.sw->predictive.meanDelayNs;
+	}
 	else if (cap.hold)
 	{
 		stats.meanWaitNs = double(cap.sw->hold.meanWaitNs.load(std::memory_order_relaxed));
@@ -1570,31 +1871,62 @@ void finishCap(CapPlan &cap, uint64_t nowNs)
 	}
 	// With Reflex the driver runs at the interval it holds (the app's own, or a failed change's earlier cap, when
 	// longer than the cap's): report that rate.
+	// The rate shown is the presented one: usedN frames per interval of the game's, or one per interval where the
+	// driver spaces the presents (paceN 1).
 	CapDecision shown = cap.decision;
-	const bool appSlower = cap.reflex && cap.driverIntervalUs > capIntervalUs(shown.fps);
+	const bool appSlower = cap.reflex && cap.driverIntervalUs > fgIntervalUs(shown.fps, cap.paceN);
 	if (appSlower)
-		shown.fps = 1.0e6 / double(cap.driverIntervalUs);
-	// One status line per change (method or cap), the first time it applies; the status follows at once.
+		shown.fps = 1.0e6 / double(cap.driverIntervalUs) * double(cap.paceN);
+	if (cap.notApplied)
+		shown.fps = 0.0;   // nothing in force; the frame generation status says why
+	// One status line per change (method, cap, or what frame generation does to it), the first time it applies; the
+	// status follows at once.
 	const uint32_t milli = uint32_t(std::lround(shown.fps * 1000.0));
 	SwapchainState &sw = *cap.sw;
+	const uint64_t fgWord = pml::encodeFgStatus(cap.fg);
 	bool changed = false;
-	if (uint32_t(method) != sw.capLoggedMethod || milli != sw.capLoggedMilli || cap.holdKind != sw.capLoggedKind)
+	bool fgNoteChanged = false;
+	if (fgWord != sw.capLoggedFg)
 	{
 		changed = true;
+		sw.capLoggedFg = fgWord;
+		std::string note = fgLogNote(cap.fg);
+		if (note != sw.capLoggedFgNote)
+		{
+			sw.capLoggedFgNote = std::move(note);
+			fgNoteChanged = true;
+		}
+	}
+	if (uint32_t(method) != sw.capLoggedMethod || milli != sw.capLoggedMilli || cap.holdKind != sw.capLoggedKind ||
+	    cap.clockSync != sw.capLoggedClock || fgNoteChanged)
+	{
+		changed = true;
+		sw.capLoggedClock = cap.clockSync;
 		sw.capLoggedMethod = uint32_t(method);
 		sw.capLoggedMilli = milli;
 		sw.capLoggedKind = cap.holdKind;
-		const char *const kNames[] = {"none", "present wait (late)", "present wait (early)", "Reflex interval",
-		                              cap.holdKind == SwapchainState::FrameHold::PresentWait
-		                                  ? "hold on the app's frame thread (its vkWaitForPresent)"
-		                                  : "hold on the app's frame thread (its present-timing poll)"};
-		if (method == pml::CapMethod::None)
+		const char *const holdCall = cap.holdKind == SwapchainState::FrameHold::PresentWait
+		                                 ? "its vkWaitForPresent" : "its present-timing poll";
+		char holdName[96], predictiveHoldName[160];
+		std::snprintf(holdName, sizeof(holdName), "hold on the app's frame thread (%s)", holdCall);
+		std::snprintf(predictiveHoldName, sizeof(predictiveHoldName),
+		              "predictive edge sync (front edge wait at the present, frame start delayed on the app's frame "
+		              "thread, %s)", holdCall);
+		const char *const predictiveName = "predictive edge sync (front edge wait at the present, frame start delayed after it)";
+		const char *const kNames[] = {"none", "present wait (late)", "present wait (early)", "Reflex interval", holdName,
+		                              predictiveName, predictiveHoldName};
+		if (cap.notApplied)
+			PML_LOG(LogLevel::Warn, "frame cap: not applied on swapchain %llu: %s", (unsigned long long)sw.serial,
+			        sw.capLoggedFgNote.c_str());
+		else if (method == pml::CapMethod::None)
 			PML_LOG(LogLevel::Info, "frame cap: off on swapchain %llu", (unsigned long long)sw.serial);
 		else
-			PML_LOG(LogLevel::Info, "frame cap: %.3f fps on swapchain %llu via %s%s%s", shown.fps,
+			PML_LOG(LogLevel::Info, "frame cap: %.3f fps on swapchain %llu via %s%s%s%s%s%s", shown.fps,
 			        (unsigned long long)sw.serial, kNames[uint32_t(method)],
+			        cap.clockSync && !cap.reflex ? ", back edge sync (on a clock)" : "",
 			        cap.decision.mode == uint32_t(pml::CapMode::Auto) ? " (auto, VRR)" : "",
-			        appSlower ? " (the driver's Reflex interval is longer than the cap's)" : "");
+			        appSlower ? " (the driver's Reflex interval is longer than the cap's)" : "",
+			        sw.capLoggedFgNote.empty() ? "" : "; frame generation: ", sw.capLoggedFgNote.c_str());
 	}
 	if (stats.sleepFailures && !sw.capSleepFailLogged)
 	{
@@ -1602,7 +1934,7 @@ void finishCap(CapPlan &cap, uint64_t nowNs)
 		PML_LOG(LogLevel::Warn, "frame cap: the present thread cannot sleep (clock_nanosleep and nanosleep refused); "
 		                        "the cap spins instead");
 	}
-	rt.report(segment, shown, method, cap.limiter || cap.hold ? &stats : nullptr, nowNs, changed);
+	rt.report(segment, shown, method, cap.limiter || cap.hold ? &stats : nullptr, nowNs, changed, fgWord);
 }
 
 // Returns false (nothing done) when none of the swapchains is known to the layer.
@@ -1963,6 +2295,27 @@ bool presentImpl(DeviceState &dev, VkQueue queue, const VkPresentInfoKHR *pPrese
 	return true;
 }
 
+// Compositor gap: right after a capped present the compositor needs the GPU for that frame (a composite pass or a
+// copy, then the flip). The app's next frame submitted at once takes the GPU first and the frame reaches the screen
+// ~1 ms later than when the GPU is free: measured in Lies of P (vkd3d-proton, KWin 6.8, NVIDIA 620.70), next-frame
+// GPU work 0.1-0.3 ms after the present -> 2 % of frames fast, 0.6-0.8 ms -> 75-83 %; the mix of the two is the VRR
+// swing (+-21 Hz at 144 fps with even presents). Holding the app's submissions for the gap after each present keeps
+// the GPU free for the compositor. Never longer than kMaxCompositorGapUs.
+void holdForCompositor(DeviceState &dev)
+{
+	const uint64_t until = dev.submitHoldUntilNs.load(std::memory_order_relaxed);
+	if (until)
+		delayUntil(systemWaitClock(), until, uint64_t(kMaxCompositorGapUs) * 1000);
+}
+
+void armCompositorGap(DeviceState &dev, const CapPlan &cap)
+{
+	// Not while frame generation puts several presents into a game frame, or its presents come from a thread of its
+	// own: the hold would sit between a game frame's presents (CapPlan::submitGapOk, as for the frame-thread holds).
+	const uint32_t gap = cap.active && cap.decision.fps > 0.0 && cap.submitGapOk ? cap.decision.compositorGapUs : 0;
+	dev.submitHoldUntilNs.store(gap ? pml::monotonicNs() + uint64_t(gap) * 1000 : 0, std::memory_order_relaxed);
+}
+
 VKAPI_ATTR VkResult VKAPI_CALL hookQueuePresent(VkQueue queue, const VkPresentInfoKHR *pPresentInfo)
 {
 	const uint64_t startNs = pml::monotonicNs();
@@ -1970,24 +2323,30 @@ VKAPI_ATTR VkResult VKAPI_CALL hookQueuePresent(VkQueue queue, const VkPresentIn
 	if (!dev)
 		return VK_ERROR_DEVICE_LOST;  // cannot happen: the loader only routes known devices here
 
-	// Frame cap: decided per present; early placement waits here, before anything of the present happens.
+	// Frame cap: decided per present; early and predictive placement wait here, before anything of the present
+	// happens.
 	CapPlan cap;
 	try
 	{
 		cap = planCap(*dev, pPresentInfo, startNs);
-		if (cap.limiter && cap.early)
-			cap.earlyWaitNs = cap.limiter->wait();
+		earlyCapWait(cap, startNs);
 	}
 	catch (...)
 	{
 		PML_LOG_ONCE(LogLevel::Error, "internal error in the frame cap; no cap on this present");
 		cap = CapPlan{};
 	}
+	// The records' present starts after a front edge wait (early, predictive placement), as RivaTuner's front edge
+	// wait comes before Present() for PresentMon on Windows: the present intervals (MsBetweenPresents, the 1 % and
+	// 0.1 % lows) are then the spacing the frames leave with, which that wait evens out. A back edge wait stays in
+	// the present (after the driver's call). docs/ARCHITECTURE.md 3.4.2.
+	const uint64_t presentStartNs = cap.earlyWaitNs ? pml::monotonicNs() : startNs;
 
 	if (dev->managedSwapchains.load(std::memory_order_relaxed) == 0)
 	{
 		const VkResult r = dev->dt.QueuePresentKHR(queue, pPresentInfo);
 		lateCapWait(cap);
+		armCompositorGap(*dev, cap);
 		finishCap(cap, pml::monotonicNs());
 		return r;
 	}
@@ -1995,13 +2354,15 @@ VKAPI_ATTR VkResult VKAPI_CALL hookQueuePresent(VkQueue queue, const VkPresentIn
 	PresentOutcome outcome;
 	try
 	{
-		if (!presentImpl(*dev, queue, pPresentInfo, startNs, outcome, cap))
+		if (!presentImpl(*dev, queue, pPresentInfo, presentStartNs, outcome, cap))
 		{
 			const VkResult r = dev->dt.QueuePresentKHR(queue, pPresentInfo);
 			lateCapWait(cap);
+			armCompositorGap(*dev, cap);
 			finishCap(cap, pml::monotonicNs());
 			return r;
 		}
+		armCompositorGap(*dev, cap);
 		finishCap(cap, pml::monotonicNs());
 		return outcome.returned;
 	}
@@ -2121,6 +2482,7 @@ VKAPI_ATTR VkResult VKAPI_CALL hookQueueSubmit(VkQueue queue, uint32_t count, co
 	auto dev = gpuTimedDevice(queue, &family);
 	if (!dev)
 		return VK_ERROR_INITIALIZATION_FAILED;
+	holdForCompositor(*dev);
 	if (!dev->gpu || family == UINT32_MAX)
 		return dev->dt.QueueSubmit(queue, count, submits, fence);
 	return dev->gpu->submit(dev->dt.QueueSubmit, queue, family, count, submits, fence);
@@ -2133,6 +2495,7 @@ VKAPI_ATTR VkResult VKAPI_CALL hookQueueSubmit2(VkQueue queue, uint32_t count, c
 	auto dev = gpuTimedDevice(queue, &family);
 	if (!dev)
 		return VK_ERROR_INITIALIZATION_FAILED;
+	holdForCompositor(*dev);
 	PFN_vkQueueSubmit2 next = (dev->dt).*Next;
 	if (!next)
 		next = dev->dt.QueueSubmit2 ? dev->dt.QueueSubmit2 : dev->dt.QueueSubmit2KHR;
@@ -2196,10 +2559,41 @@ VKAPI_ATTR VkResult VKAPI_CALL hookLatencySleep(VkDevice device, VkSwapchainKHR 
 	if (r == VK_SUCCESS)
 		if (auto sw = findSwapchain(*dev, swapchain))
 		{
-			sw->lowLatency.lastSleepNs.store(pml::monotonicNs(), std::memory_order_relaxed);
+			const uint64_t now = pml::monotonicNs();
+			const uint32_t tid = currentThread();
+			sw->lowLatency.lastSleepTid.store(tid, std::memory_order_relaxed);
+			sw->lowLatency.lastSleepNs.store(now, std::memory_order_relaxed);
 			sw->lowLatency.sleeps.fetch_add(1, std::memory_order_relaxed);
+			// A game frame starts here: the frame cap counts the presents per game frame from it (fg_detect.hpp).
+			if (CapRuntime::get().everActive())
+			{
+				std::lock_guard<std::mutex> lock(sw->fgMutex);
+				// (Not twice: a present on another thread may just have started the count from this very call.)
+				if (sw->fg.lastTickNs() != now)
+					sw->fg.onTick(now, tid);
+				sw->gate.onTick(tid);
+			}
 		}
 	return r;
+}
+
+// The game's Reflex markers pass through. The frame cap reads one kind: a frame generator puts each of its presents
+// between out-of-band present markers that carry the game frame's id, which tells the driver, and the cap, that
+// several presents belong to one game frame (FgPaceProbe).
+VKAPI_ATTR void VKAPI_CALL hookSetLatencyMarker(VkDevice device, VkSwapchainKHR swapchain,
+                                                const VkSetLatencyMarkerInfoNV *pLatencyMarkerInfo)
+{
+	auto dev = deviceFor(dispatchKey(device));
+	if (!dev || !dev->dt.SetLatencyMarkerNV)
+		return;
+	dev->dt.SetLatencyMarkerNV(device, swapchain, pLatencyMarkerInfo);
+	if (pLatencyMarkerInfo && pLatencyMarkerInfo->marker == VK_LATENCY_MARKER_OUT_OF_BAND_PRESENT_START_NV &&
+	    CapRuntime::get().everActive())
+		if (auto sw = findSwapchain(*dev, swapchain))
+		{
+			std::lock_guard<std::mutex> lock(sw->fgMutex);
+			sw->pace.onOobPresent(pLatencyMarkerInfo->presentID);
+		}
 }
 
 // The app's present waits: the frame cap's hold placement (holdPresentWait). A failed or timed-out wait passes.
@@ -2272,6 +2666,7 @@ const Hook kDeviceHooks[] = {
 	HOOK("vkSetSwapchainPresentTimingQueueSizeEXT", hookSetQueueSize),
 	HOOK("vkSetLatencySleepModeNV", hookSetLatencySleepMode),
 	HOOK("vkLatencySleepNV", hookLatencySleep),
+	HOOK("vkSetLatencyMarkerNV", hookSetLatencyMarker),
 	HOOK("vkWaitForPresentKHR", hookWaitForPresent),
 	HOOK("vkWaitForPresent2KHR", hookWaitForPresent2),
 	HOOK("vkGetPastPresentationTimingEXT", hookGetPastPresentationTiming),

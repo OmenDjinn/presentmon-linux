@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // d3d11_truth: minimal D3D11 flip-model test program for presentmon-linux runs under Wine/Proton + DXVK.
 //
-//   d3d11_truth.exe [--seconds S] [--sync N] [--cpu-ms MS] [--fps F] [--buffers 2|3] [--log PATH]
+//   d3d11_truth.exe [--seconds S] [--sync N] [--cpu-ms MS] [--jitter-ms J] [--fps F] [--buffers 2|3] [--log PATH]
 //                   [--width W] [--height H] [--framestats] [--allow-uncapped] [--colour R,G,B]
 //
 // WINDOWED ONLY. Opens a WS_OVERLAPPEDWINDOW window with a W x H client area (default and maximum 1280x720),
@@ -9,7 +9,7 @@
 // 2-3 buffers) and, for S seconds, per frame:
 //   1. pumps window messages,
 //   2. waits for the frame's deadline when a frame cap is set (--fps; NtDelayExecution plus a short spin),
-//   3. spins the CPU for --cpu-ms milliseconds (the "game work"),
+//   3. spins the CPU for --cpu-ms milliseconds (the "game work"), plus a random 0..--jitter-ms (uneven work),
 //   4. clears the back buffer to a colour that changes every frame (or to the fixed --colour, 0-1 each),
 //   5. calls Present(sync, 0) and, with --framestats, IDXGISwapChain::GetFrameStatistics.
 // Sync interval 0 without a cap of at most 500 fps is refused unless --allow-uncapped is given.
@@ -205,6 +205,7 @@ struct Options
 	double seconds = 10.0;
 	UINT sync = 1;
 	double cpuMs = 0.0;
+	double jitterMs = 0.0;
 	double fps = 0.0;
 	UINT buffers = 2;
 	UINT width = 1280, height = 720;
@@ -235,7 +236,7 @@ bool parseOptions(int argc, char **argv, Options *o)
 					return false;
 			o->fixedColour = true;
 		}
-		else if ((a == "--seconds" || a == "--sync" || a == "--cpu-ms" || a == "--fps" || a == "--buffers" ||
+		else if ((a == "--seconds" || a == "--sync" || a == "--cpu-ms" || a == "--jitter-ms" || a == "--fps" || a == "--buffers" ||
 		          a == "--log" || a == "--width" || a == "--height") &&
 		         (v = value()) != nullptr)
 		{
@@ -245,6 +246,8 @@ bool parseOptions(int argc, char **argv, Options *o)
 				o->sync = UINT(std::atoi(v));
 			else if (a == "--cpu-ms")
 				o->cpuMs = std::atof(v);
+			else if (a == "--jitter-ms")
+				o->jitterMs = std::atof(v);
 			else if (a == "--fps")
 				o->fps = std::atof(v);
 			else if (a == "--buffers")
@@ -259,7 +262,8 @@ bool parseOptions(int argc, char **argv, Options *o)
 		else
 			return false;
 	}
-	return o->seconds > 0 && o->seconds <= 120 && o->sync <= 4 && o->cpuMs >= 0 && o->cpuMs <= 50 && o->fps >= 0 &&
+	return o->seconds > 0 && o->seconds <= 120 && o->sync <= 4 && o->cpuMs >= 0 && o->cpuMs <= 50 &&
+	       o->jitterMs >= 0 && o->jitterMs <= 50 && o->fps >= 0 &&
 	       o->buffers >= 2 && o->buffers <= 3 && o->width >= 64 && o->width <= 1280 && o->height >= 64 &&
 	       o->height <= 720;
 }
@@ -271,7 +275,8 @@ int main(int argc, char **argv)
 	Options opt;
 	if (!parseOptions(argc, argv, &opt))
 	{
-		report("usage: d3d11_truth.exe [--seconds S<=120] [--sync 0-4] [--cpu-ms MS<=50] [--fps F] [--buffers 2|3] "
+		report("usage: d3d11_truth.exe [--seconds S<=120] [--sync 0-4] [--cpu-ms MS<=50] [--jitter-ms J<=50] [--fps F] "
+		       "[--buffers 2|3] "
 		       "[--log PATH] [--width W<=1280] [--height H<=720] [--framestats] [--allow-uncapped] [--colour R,G,B]\n");
 		return 1;
 	}
@@ -374,6 +379,7 @@ int main(int argc, char **argv)
 	std::vector<FrameLog> log;
 	log.reserve(size_t(std::min(opt.seconds * 2000.0 + 1000.0, 1.0e6)));
 	const int64_t cpuTicks = int64_t(opt.cpuMs * qpf / 1000.0);
+	uint64_t lcg = 0x9E3779B97F4A7C15ull;   // --jitter-ms: deterministic, as vk_truth's
 	const int64_t runTicks = int64_t(opt.seconds * qpf);
 	const int64_t periodTicks = opt.fps > 0 ? int64_t(qpf / opt.fps) : 0;
 	const int64_t t0 = qpc();
@@ -409,7 +415,13 @@ int main(int argc, char **argv)
 		const int64_t workStart = qpc();
 
 		// "Game work": spin on the CPU.
-		while (qpc() - workStart < cpuTicks)
+		int64_t workTicks = cpuTicks;
+		if (opt.jitterMs > 0)
+		{
+			lcg = lcg * 6364136223846793005ull + 1442695040888963407ull;
+			workTicks += int64_t(double(lcg >> 11) / double(1ull << 53) * opt.jitterMs * qpf / 1000.0);
+		}
+		while (qpc() - workStart < workTicks)
 		{
 		}
 

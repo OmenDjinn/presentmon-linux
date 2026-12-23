@@ -11,6 +11,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <pthread.h>
+#include <strings.h>
 
 namespace pml::layer {
 
@@ -23,10 +24,14 @@ constexpr uint64_t kWantedForNs = 2'000'000'000ull;           // vrrInfo() keeps
 
 CapRuntime *g_runtime = nullptr;   // the process's runtime, for the fork handlers
 
-uint64_t packSettings(uint32_t mode, uint32_t fpsMilli, uint32_t placement, uint32_t flags)
+uint64_t packSettings(const pml::CapControl &c)
 {
-	return uint64_t(fpsMilli) | uint64_t(mode & 0xffu) << 32 | uint64_t(placement & 0xffu) << 40 |
-	       uint64_t(flags & 0xffffu) << 48;
+	// A multiplier outside 1..kCapMaxFgMultiplier or a layout this layer does not know (a newer reader's value,
+	// garbage): automatic.
+	const uint32_t fg = c.fgMultiplier <= pml::kCapMaxFgMultiplier ? c.fgMultiplier : 0;
+	const uint32_t layout = c.fgLayout <= pml::kCapMaxFgLayout ? c.fgLayout : 0;
+	return uint64_t(c.fpsMilli) | uint64_t(c.mode & 0xffu) << 32 | uint64_t(c.placement & 0xffu) << 40 |
+	       uint64_t(c.flags & 0xffu) << 48 | uint64_t(fg) << 56 | uint64_t(layout) << 60;
 }
 
 uint32_t toMilli(double v)
@@ -83,7 +88,8 @@ CapRuntime::CapRuntime(OutputSource source, bool backgroundThread)
     : source_(std::move(source)), backgroundThread_(backgroundThread)
 {
 	const pml::CapControl env = controlFromEnvironment();
-	settings_.store(packSettings(env.mode, env.fpsMilli, env.placement, env.flags), std::memory_order_relaxed);
+	settings_.store(packSettings(env), std::memory_order_relaxed);
+	compositorGapUs_.store(std::min(env.compositorGapUs, kMaxCompositorGapUs), std::memory_order_relaxed);
 }
 
 bool CapRuntime::parseCapValue(const char *text, uint32_t *mode, uint32_t *fpsMilli)
@@ -111,6 +117,70 @@ bool CapRuntime::parseCapValue(const char *text, uint32_t *mode, uint32_t *fpsMi
 	return true;
 }
 
+bool CapRuntime::parseFgMultiplier(const char *text, uint32_t *multiplier)
+{
+	if (!text || !*text)
+		return false;
+	if (!strcasecmp(text, "auto"))
+	{
+		*multiplier = 0;
+		return true;
+	}
+	if (!strcasecmp(text, "off"))
+	{
+		*multiplier = 1;
+		return true;
+	}
+	// "2" and "2x"
+	if (text[0] < '1' || text[0] > char('0' + pml::kCapMaxFgMultiplier) ||
+	    !(text[1] == '\0' || ((text[1] == 'x' || text[1] == 'X') && text[2] == '\0')))
+		return false;
+	*multiplier = uint32_t(text[0] - '0');
+	return true;
+}
+
+bool CapRuntime::parseFgLayout(const char *text, uint32_t *layout)
+{
+	if (!text)
+		return false;
+	static const struct
+	{
+		const char *name;
+		pml::CapFgLayout layout;
+	} kNames[] = {
+		{"auto", pml::CapFgLayout::Auto},
+		{"above", pml::CapFgLayout::Above},
+		{"below-sync", pml::CapFgLayout::BelowSync},
+		{"below-async", pml::CapFgLayout::BelowAsync},
+	};
+	for (const auto &n : kNames)
+	{
+		if (!strcasecmp(text, n.name))
+		{
+			*layout = uint32_t(n.layout);
+			return true;
+		}
+	}
+	return false;
+}
+
+bool CapRuntime::parsePlacement(const char *text, uint32_t *placement)
+{
+	if (!text)
+		return false;
+	if (!strcasecmp(text, "async") || !strcasecmp(text, "late"))
+		*placement = uint32_t(pml::CapPlacement::Late);
+	else if (!strcasecmp(text, "back"))
+		*placement = uint32_t(pml::CapPlacement::Back);
+	else if (!strcasecmp(text, "front") || !strcasecmp(text, "early"))
+		*placement = uint32_t(pml::CapPlacement::Early);
+	else if (!strcasecmp(text, "predictive"))
+		*placement = uint32_t(pml::CapPlacement::Predictive);
+	else
+		return false;
+	return true;
+}
+
 pml::CapControl CapRuntime::controlFromEnvironment()
 {
 	pml::CapControl c = {};
@@ -128,10 +198,27 @@ pml::CapControl CapRuntime::controlFromEnvironment()
 		}
 	}
 	if (const char *v = std::getenv("PRESENTMON_CAP_PLACEMENT"))
-		c.placement = !std::strcmp(v, "early") ? uint32_t(pml::CapPlacement::Early) : uint32_t(pml::CapPlacement::Late);
+	{
+		uint32_t placement = 0;
+		if (parsePlacement(v, &placement))
+			c.placement = placement;
+		else
+			PML_LOG(LogLevel::Warn, "PRESENTMON_CAP_PLACEMENT=%s is not async, back, front or predictive (or late, "
+			                        "early): async", v);
+	}
+	if (const char *v = std::getenv("PRESENTMON_CAP_COMPOSITOR_GAP_US"))
+		c.compositorGapUs = std::min<uint32_t>(uint32_t(std::strtoul(v, nullptr, 10)), kMaxCompositorGapUs);
 	if (const char *v = std::getenv("PRESENTMON_CAP_REFLEX"))
 		if (!std::strcmp(v, "0") || !std::strcmp(v, "off"))
 			c.flags |= pml::kCapNoReflex;
+	if (const char *v = std::getenv("PRESENTMON_CAP_FG"))
+		if (!parseFgMultiplier(v, &c.fgMultiplier))
+			PML_LOG_ONCE(LogLevel::Warn, "PRESENTMON_CAP_FG=%s is not auto, off or 1 to %u: automatic", v,
+			             pml::kCapMaxFgMultiplier);
+	if (const char *v = std::getenv("PRESENTMON_CAP_FG_LAYOUT"))
+		if (!parseFgLayout(v, &c.fgLayout))
+			PML_LOG_ONCE(LogLevel::Warn,
+			             "PRESENTMON_CAP_FG_LAYOUT=%s is not auto, above, below-sync or below-async: automatic", v);
 	return c;
 }
 
@@ -236,7 +323,8 @@ CapDecision CapRuntime::decide(pml::Segment *segment, uint32_t width, uint32_t h
 				else if (c.mode == uint32_t(pml::CapMode::Auto) && c.fpsMilli && outOfRange)
 					PML_LOG(LogLevel::Warn, "frame cap: auto bound %.3f fps is outside 1-10000 fps: ignored", want);
 				// Settings first, generation second: a reader that sees the new generation sees the new settings.
-				settings_.store(packSettings(c.mode, c.fpsMilli, c.placement, c.flags), std::memory_order_release);
+				settings_.store(packSettings(c), std::memory_order_release);
+				compositorGapUs_.store(std::min(c.compositorGapUs, kMaxCompositorGapUs), std::memory_order_release);
 				seenGeneration_.store(c.generation, std::memory_order_release);
 			}
 		}
@@ -248,7 +336,10 @@ CapDecision CapRuntime::decide(pml::Segment *segment, uint32_t width, uint32_t h
 	d.generation = generation;
 	d.mode = uint32_t(packed >> 32) & 0xffu;
 	d.placement = uint32_t(packed >> 40) & 0xffu;
-	d.allowReflex = !((uint32_t(packed >> 48) & 0xffffu) & pml::kCapNoReflex);
+	d.allowReflex = !((uint32_t(packed >> 48) & 0xffu) & pml::kCapNoReflex);
+	d.fgMultiplier = uint32_t(packed >> 56) & 0xfu;
+	d.fgLayout = uint32_t(packed >> 60) & 0x7u;
+	d.compositorGapUs = compositorGapUs_.load(std::memory_order_acquire);
 	const double fps = double(uint32_t(packed)) / 1000.0;
 	if (d.mode == uint32_t(pml::CapMode::Auto))
 	{
@@ -265,7 +356,7 @@ CapDecision CapRuntime::decide(pml::Segment *segment, uint32_t width, uint32_t h
 }
 
 void CapRuntime::report(pml::Segment *segment, const CapDecision &d, pml::CapMethod method, const LimiterStats *stats,
-                        uint64_t nowNs, bool force)
+                        uint64_t nowNs, bool force, uint64_t fgStatus)
 {
 	if (!segment)
 		return;
@@ -288,6 +379,9 @@ void CapRuntime::report(pml::Segment *segment, const CapDecision &d, pml::CapMet
 		s.meanWaitUs = uint32_t(std::lround(stats->meanWaitNs / 1000.0));
 		s.lateP99Us = stats->releaseP99Ns / 1000;
 	}
+	// Before the status and its appliedGeneration: a reader that waits for its settings to be applied then reads the
+	// frame generation state that belongs to them.
+	pml::writeFgStatus(*segment, fgStatus);
 	pml::writeCapStatus(*segment, s);
 	reportedGeneration_.store(gen, std::memory_order_relaxed);
 }

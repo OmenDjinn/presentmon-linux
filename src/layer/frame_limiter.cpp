@@ -145,7 +145,18 @@ uint64_t FrameLimiter::wait()
 	}
 
 	uint64_t waited = 0;
-	const uint64_t deadline = nextNs_;
+	const uint64_t tolerance = std::min<uint64_t>(kMaxCatchUpNs, T / 8);
+	uint64_t deadline = nextNs_;
+	// Clock sync (back edge sync): a frame later than its tick waits for the next one; the ticks it missed are
+	// skipped, so frames keep starting on the clock.
+	bool skipped = false;
+	if (clockSync_ && now > deadline + tolerance)
+	{
+		const uint64_t missed = (now - deadline + T - 1) / T;
+		deadline += missed * T;
+		stats_.skippedTicks += missed;
+		skipped = true;
+	}
 	if (now < deadline)
 	{
 		const uint64_t start = now;
@@ -171,9 +182,8 @@ uint64_t FrameLimiter::wait()
 	}
 
 	// Stay on the grid when on time (or late by wake-up noise only); a frame that came really late
-	// re-anchors instead of catching up with a short frame.
-	const uint64_t tolerance = std::min<uint64_t>(kMaxCatchUpNs, T / 8);
-	if (now <= deadline + tolerance)
+	// re-anchors instead of catching up with a short frame (async), or waited for the next tick (clock sync).
+	if (skipped || now <= deadline + tolerance)
 	{
 		nextNs_ = deadline + T;
 	}
@@ -186,6 +196,70 @@ uint64_t FrameLimiter::wait()
 	// ~1 s at typical rates (alpha 1/64).
 	stats_.meanWaitNs += (double(waited) - stats_.meanWaitNs) / 64.0;
 	return waited;
+}
+
+// ---- Predictive edge sync -------------------------------------------------------------------
+
+int64_t EdgePredictor::margin(int64_t spread) const
+{
+	return std::min<int64_t>(kBaseMarginNs + spread / 8, std::max<int64_t>(kBaseMarginNs, int64_t(intervalNs_ / 4)));
+}
+
+void EdgePredictor::add(int64_t slackNs, uint64_t intervalNs)
+{
+	if (intervalNs == 0)
+		return;
+	const int64_t T = int64_t(intervalNs);
+	if (intervalNs != intervalNs_)
+	{
+		intervalNs_ = intervalNs;
+		lead_ = goal_ = T;   // no delay until a window has passed
+		presents_ = 0;
+		windowCount_ = 0;
+		windows_ = 0;
+		late_ = 0;
+	}
+	if (lead_ > goal_)
+		lead_ = std::max(goal_, lead_ - std::max<int64_t>(50'000, T / 64));
+	recent_[presents_++ % 3] = lead_;
+	if (slackNs < 0)
+	{
+		// Late: start earlier by the lateness, relative to the lead its frame may have started under; a new window
+		// (the frames still in flight started under the old lead and say nothing about the new one).
+		int64_t base = lead_;
+		for (size_t i = 0; i < std::min<uint64_t>(presents_, 3); i++)
+			base = std::min(base, recent_[i]);
+		const int64_t spread = windowCount_ ? windowMax_ - windowMin_ : 0;
+		lead_ = goal_ = std::clamp(std::max(lead_, base - slackNs + margin(spread)), -T, 2 * T);
+		windowCount_ = 0;
+		late_++;
+		return;
+	}
+	if (windowCount_ == 0)
+		windowMin_ = windowMax_ = slackNs;
+	windowMin_ = std::min(windowMin_, slackNs);
+	windowMax_ = std::max(windowMax_, slackNs);
+	const size_t window = std::clamp<size_t>(size_t(std::llround(1.0e9 / double(intervalNs))), kMinWindow, kMaxWindow);
+	if (++windowCount_ < window)
+		return;
+	// From at most one interval: a larger lead delayed nothing, so the slack was measured at that one.
+	const int64_t excess = windowMin_ - margin(windowMax_ - windowMin_);
+	if (excess > 0)
+		goal_ = std::clamp(std::min(lead_, T) - (excess + 1) / 2, -T, 2 * T);
+	windowCount_ = 0;
+	windows_++;
+	lastMin_ = windowMin_;
+}
+
+uint64_t delayUntil(WaitClock &clock, uint64_t targetNs, uint64_t maxNs)
+{
+	const uint64_t start = clock.now();
+	if (targetNs <= start || targetNs - start > maxNs)
+		return 0;
+	if (!clock.sleepUntil(targetNs))
+		return 0;   // a sandbox refused the sleep: no delay (never a spin for this one)
+	const uint64_t end = clock.now();
+	return end > start ? end - start : 0;
 }
 
 // ---- Policy ---------------------------------------------------------------------------------

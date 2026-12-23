@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Tests for the layer <-> reader contract (src/common).
 #include "pml/clock.hpp"
+#include "pml/fg_status.hpp"
 #include "pml/process_info.hpp"
 #include "pml/shm.hpp"
 
@@ -12,6 +13,8 @@
 #include <fcntl.h>
 #include <filesystem>
 #include <sched.h>
+#include <set>
+#include <string>
 #include <sys/mman.h>
 #include <sys/mount.h>
 #include <sys/stat.h>
@@ -161,6 +164,9 @@ TEST(Segment, CapControlRoundTrip)
 	initial.mode = uint32_t(CapMode::Fixed);
 	initial.fpsMilli = 141000;
 	initial.placement = uint32_t(CapPlacement::Early);
+	initial.fgMultiplier = 2;
+	initial.fgLayout = uint32_t(CapFgLayout::Above);
+	initial.compositorGapUs = 700;
 	std::string error;
 	std::string name = uniqueName("cap");
 	guard.segment = Segment::create(name, testIdentity(), 64, {}, &error, &initial);
@@ -175,17 +181,25 @@ TEST(Segment, CapControlRoundTrip)
 	EXPECT_EQ(c.mode, uint32_t(CapMode::Fixed));
 	EXPECT_EQ(c.fpsMilli, 141000u);
 	EXPECT_EQ(c.placement, uint32_t(CapPlacement::Early));
+	EXPECT_EQ(c.fgMultiplier, 2u) << "frame generation multiplier seeded at creation";
+	EXPECT_EQ(c.fgLayout, uint32_t(CapFgLayout::Above));
+	EXPECT_EQ(readFgStatus(*reader), 0u) << "no frame generation state until the layer writes one";
+	EXPECT_EQ(c.compositorGapUs, 700u);
 
 	// A reader writes the setting: generation moves, the status stays.
 	c.mode = uint32_t(CapMode::Auto);
 	c.fpsMilli = 0;
 	c.flags = kCapNoReflex;
+	c.fgMultiplier = 3;
+	c.fgLayout = uint32_t(CapFgLayout::BelowAsync);
 	c.effectiveMilli = 999;   // ignored: readers do not write the status
 	EXPECT_EQ(writeCapControl(*reader, c), 4u);
 	CapControl d = readCapControl(*guard.segment);
 	EXPECT_EQ(d.generation, 4u);
 	EXPECT_EQ(d.mode, uint32_t(CapMode::Auto));
 	EXPECT_EQ(d.flags, uint32_t(kCapNoReflex));
+	EXPECT_EQ(d.fgMultiplier, 3u);
+	EXPECT_EQ(d.fgLayout, uint32_t(CapFgLayout::BelowAsync));
 	EXPECT_EQ(d.effectiveMilli, 0u);
 
 	// The layer writes the status: the setting and generation stay.
@@ -201,10 +215,532 @@ TEST(Segment, CapControlRoundTrip)
 	EXPECT_EQ(e.generation, 4u);
 	EXPECT_EQ(e.appliedGeneration, 4u);
 	EXPECT_EQ(e.mode, uint32_t(CapMode::Auto));
+	EXPECT_EQ(e.fgMultiplier, 3u) << "the layer's status write leaves the setting alone";
+	EXPECT_EQ(e.fgLayout, uint32_t(CapFgLayout::BelowAsync));
+
+	// The frame generation state: one word, written by the layer only, untouched by a reader's settings write.
+	FgStatus fg;
+	fg.valid = true;
+	fg.usedN = 2;
+	fg.seenS = 2;
+	fg.conf = FgConf::High;
+	fg.layout = FgLayout::SyncBurst;
+	writeFgStatus(*guard.segment, encodeFgStatus(fg));
+	EXPECT_EQ(decodeFgStatus(readFgStatus(*reader)), fg);
+	writeCapControl(*reader, c);
+	EXPECT_EQ(decodeFgStatus(readFgStatus(*guard.segment)), fg) << "a settings write leaves the layer's state alone";
 	EXPECT_EQ(e.method, uint32_t(CapMethod::Reflex));
 	EXPECT_EQ(e.effectiveMilli, 224000u);
 	EXPECT_EQ(e.refreshMilli, 239991u);
 	EXPECT_EQ(e.vrr, 1u);
+}
+
+TEST(FgStatus, EncodeDecode)
+{
+	EXPECT_EQ(encodeFgStatus(FgStatus{}), 0u) << "invalid: the word a layer without the field leaves";
+	EXPECT_FALSE(decodeFgStatus(0).valid);
+	EXPECT_EQ(describeFgStatus(decodeFgStatus(0)), "");
+	EXPECT_EQ(describeFgShort(decodeFgStatus(0)), "");
+
+	// Every field survives the word, one at a time and all together.
+	FgStatus all;
+	all.valid = true;
+	all.usedN = 6;
+	all.seenS = 5;
+	all.conf = FgConf::High;
+	all.layout = FgLayout::AsyncNoReflex;
+	all.source = FgSource::Carried;
+	all.why = FgWhy::Settling;
+	all.explicitN = all.notApplied = all.mismatch = all.clamped = all.oscillating = true;
+	all.earlyForcedLate = all.smoothMotionHint = all.reflex = all.presentPaced = true;
+	EXPECT_EQ(decodeFgStatus(encodeFgStatus(all)), all);
+	for (uint32_t layout = 0; layout <= uint32_t(FgLayout::AsyncNoReflex); layout++)
+	{
+		for (uint32_t why = 0; why <= uint32_t(FgWhy::Settling); why++)
+		{
+			FgStatus s;
+			s.valid = true;
+			s.layout = FgLayout(layout);
+			s.why = FgWhy(why);
+			s.notApplied = why != 0;
+			EXPECT_EQ(decodeFgStatus(encodeFgStatus(s)), s);
+			EXPECT_FALSE(describeFgStatus(s).empty());
+			EXPECT_EQ(fgNotAppliedReason(s).empty(), why == 0);
+		}
+	}
+	const auto one = [](auto set) {
+		FgStatus s;
+		s.valid = true;
+		set(s);
+		EXPECT_EQ(decodeFgStatus(encodeFgStatus(s)), s);
+	};
+	one([](FgStatus &s) { s.explicitN = true; });
+	one([](FgStatus &s) { s.notApplied = true; });
+	one([](FgStatus &s) { s.mismatch = true; });
+	one([](FgStatus &s) { s.clamped = true; });
+	one([](FgStatus &s) { s.oscillating = true; });
+	one([](FgStatus &s) { s.earlyForcedLate = true; });
+	one([](FgStatus &s) { s.smoothMotionHint = true; });
+	one([](FgStatus &s) { s.reflex = true; });
+	one([](FgStatus &s) { s.presentPaced = true; });
+	one([](FgStatus &s) { s.source = FgSource::User; });
+	one([](FgStatus &s) { s.conf = FgConf::Medium; });
+}
+
+TEST(FgStatus, Describe)
+{
+	FgStatus s;
+	s.valid = true;
+	s.layout = FgLayout::None;
+	s.conf = FgConf::High;
+	s.seenS = 1;
+	EXPECT_EQ(describeFgStatus(s), "none detected, using 1x");
+	EXPECT_EQ(describeFgShort(s), "") << "no frame generation: the overlay line stays as it was";
+
+	s.layout = FgLayout::SyncBurst;
+	s.usedN = s.seenS = 2;
+	EXPECT_EQ(describeFgStatus(s), "detected 2x (Reflex calls), using 2x");
+	EXPECT_EQ(describeFgShort(s), ", fg auto (2x)");
+
+	s.explicitN = true;
+	s.usedN = 3;
+	s.mismatch = true;
+	EXPECT_EQ(describeFgStatus(s), "set 3x, 2x seen at the layer (generated frames presented on the game's thread)");
+	EXPECT_EQ(describeFgShort(s), ", fg 3x set / 2x seen");
+
+	FgStatus p;
+	p.valid = true;
+	p.explicitN = true;
+	p.usedN = 2;
+	p.notApplied = true;
+	p.why = FgWhy::NoTicks;
+	EXPECT_EQ(describeFgShort(p), ", fg: cap not applied");
+	EXPECT_NE(fgNotAppliedReason(p).find("cannot be counted"), std::string::npos);
+	p.notApplied = false;
+	EXPECT_EQ(fgNotAppliedReason(p), "") << "a reason only while the cap is not applied";
+
+	FgStatus hint;
+	hint.valid = true;
+	hint.layout = FgLayout::Above;
+	hint.source = FgSource::Hint;
+	hint.smoothMotionHint = true;
+	EXPECT_NE(describeFgStatus(hint).find("Smooth Motion"), std::string::npos);
+	EXPECT_NE(describeFgStatus(hint).find("(set the multiplier)"), std::string::npos);
+	EXPECT_EQ(describeFgShort(hint), ", fg: set multiplier") << "the short form says the same";
+
+	FgStatus settling;
+	settling.valid = true;
+	settling.layout = FgLayout::Settling;
+	EXPECT_EQ(describeFgShort(settling), ", fg settling");
+	EXPECT_TRUE(fgStatusNotable(settling));
+
+	// Switched off by hand: said so, also with a generator counted and a layout stored.
+	FgStatus off;
+	off.valid = true;
+	off.explicitN = true;
+	off.usedN = 1;
+	off.seenS = 1;
+	off.layout = FgLayout::None;
+	EXPECT_EQ(describeFgStatus(off), "off (set by hand)");
+	EXPECT_FALSE(fgStatusNotable(off)) << "nothing to report on its own: the setting text says 'fg off'";
+	off.layout = FgLayout::SyncBurst;
+	off.seenS = 2;
+	off.mismatch = true;
+	EXPECT_EQ(describeFgStatus(off), "off (set by hand), 2x seen at the layer");
+	EXPECT_TRUE(fgStatusNotable(off));
+	off.layout = FgLayout::Settling;
+	EXPECT_EQ(describeFgStatus(off), "off (set by hand), 2x seen at the layer") << "off wins over settling";
+
+	// The layout "above" set by hand shows without a multiplier too, and says when the count contradicts it.
+	FgStatus above;
+	above.valid = true;
+	above.layout = FgLayout::Above;
+	above.source = FgSource::User;
+	above.usedN = 1;
+	above.seenS = 1;
+	EXPECT_TRUE(fgStatusNotable(above));
+	EXPECT_EQ(describeFgStatus(above), "generator below the layer (set by hand), multiplier not set, using 1x");
+	above.seenS = 2;
+	above.mismatch = true;
+	EXPECT_NE(describeFgStatus(above).find("the layer counts 2x"), std::string::npos);
+	// The driver spaces the presents themselves (DLSS frame generation): said after the count, whatever is set.
+	FgStatus paced;
+	paced.valid = true;
+	paced.layout = FgLayout::AsyncReflex;
+	paced.conf = FgConf::High;
+	paced.usedN = paced.seenS = 3;
+	paced.reflex = paced.presentPaced = true;
+	EXPECT_EQ(describeFgStatus(paced), "detected 3x (Reflex calls), using 3x; the driver spaces the presented frames, "
+	                                   "Reflex interval at the cap itself");
+	EXPECT_EQ(describeFgShort(paced), ", fg auto (3x)");
+	paced.explicitN = true;
+	paced.usedN = 2;
+	paced.mismatch = true;
+	EXPECT_EQ(describeFgStatus(paced),
+	          "set 2x, 3x seen at the layer (presents from another thread, paced through Reflex only); the driver "
+	          "spaces the presented frames, Reflex interval at the cap itself");
+	paced.usedN = 1;
+	EXPECT_EQ(describeFgStatus(paced), "off (set by hand), 3x seen at the layer; the driver spaces the presented "
+	                                   "frames, Reflex interval at the cap itself");
+	FgStatus none;
+	none.valid = true;
+	none.layout = FgLayout::None;
+	none.usedN = none.seenS = 1;
+	EXPECT_FALSE(fgStatusNotable(none));
+	EXPECT_FALSE(fgStatusNotable(FgStatus()));
+}
+
+// The word is read by a CLI, a GUI and an overlay that may be older or newer than the layer: the numbers stay.
+static_assert(uint32_t(FgLayout::Unknown) == 0 && uint32_t(FgLayout::None) == 1 && uint32_t(FgLayout::Above) == 2 &&
+              uint32_t(FgLayout::SyncBurst) == 3 && uint32_t(FgLayout::AsyncReflex) == 4 &&
+              uint32_t(FgLayout::Settling) == 5 && uint32_t(FgLayout::Multi) == 6 &&
+              uint32_t(FgLayout::AsyncNoReflex) == 7);
+static_assert(uint32_t(FgConf::None) == 0 && uint32_t(FgConf::Medium) == 1 && uint32_t(FgConf::High) == 2);
+static_assert(uint32_t(FgSource::Observed) == 0 && uint32_t(FgSource::Hint) == 1 && uint32_t(FgSource::User) == 2 &&
+              uint32_t(FgSource::Carried) == 3);
+static_assert(uint32_t(FgWhy::None) == 0 && uint32_t(FgWhy::NoTicks) == 1 && uint32_t(FgWhy::AsyncNoReflex) == 2 &&
+              uint32_t(FgWhy::ReflexOff) == 3 && uint32_t(FgWhy::ReflexRejected) == 4 &&
+              uint32_t(FgWhy::StaleTicks) == 5 && uint32_t(FgWhy::Settling) == 6);
+
+TEST(FgStatus, WordLayout)
+{
+	// One field at a time at its place in the word.
+	const auto word = [](auto set) {
+		FgStatus s;
+		s.valid = true;
+		s.usedN = 0;
+		set(s);
+		return encodeFgStatus(s) & ~(uint64_t(1) << 63);
+	};
+	EXPECT_EQ(word([](FgStatus &s) { s.usedN = 6; }), 6u);
+	EXPECT_EQ(word([](FgStatus &s) { s.seenS = 5; }), 5u << 4);
+	EXPECT_EQ(word([](FgStatus &s) { s.conf = FgConf::High; }), 2u << 8);
+	EXPECT_EQ(word([](FgStatus &s) { s.layout = FgLayout::AsyncNoReflex; }), 7u << 10);
+	EXPECT_EQ(word([](FgStatus &s) { s.why = FgWhy::Settling; }), 6u << 13);
+	EXPECT_EQ(word([](FgStatus &s) { s.explicitN = true; }), 1u << 18);
+	EXPECT_EQ(word([](FgStatus &s) { s.notApplied = true; }), 1u << 19);
+	EXPECT_EQ(word([](FgStatus &s) { s.mismatch = true; }), 1u << 20);
+	EXPECT_EQ(word([](FgStatus &s) { s.source = FgSource::Carried; }), 3u << 21);
+	EXPECT_EQ(word([](FgStatus &s) { s.clamped = true; }), 1u << 23);
+	EXPECT_EQ(word([](FgStatus &s) { s.oscillating = true; }), 1u << 24);
+	EXPECT_EQ(word([](FgStatus &s) { s.earlyForcedLate = true; }), 1u << 25);
+	EXPECT_EQ(word([](FgStatus &s) { s.smoothMotionHint = true; }), 1u << 26);
+	EXPECT_EQ(word([](FgStatus &s) { s.reflex = true; }), 1u << 27);
+	EXPECT_EQ(word([](FgStatus &s) { s.presentPaced = true; }), 1u << 28);
+	for (uint32_t layout = 0; layout <= 7; layout++)
+	{
+		FgStatus s;
+		s.valid = true;
+		s.layout = FgLayout(layout);
+		EXPECT_EQ(decodeFgStatus(encodeFgStatus(s)).layout, FgLayout(layout));
+	}
+}
+
+TEST(FgStatus, Notable)
+{
+	const auto plain = [] {
+		FgStatus s;
+		s.valid = true;
+		s.layout = FgLayout::None;
+		s.usedN = s.seenS = 1;
+		return s;
+	};
+	EXPECT_FALSE(fgStatusNotable(plain()));
+	// Each thing worth a line, on its own.
+	const auto with = [&](auto set) {
+		FgStatus s = plain();
+		set(s);
+		return fgStatusNotable(s);
+	};
+	EXPECT_TRUE(with([](FgStatus &s) { s.notApplied = true; }));
+	EXPECT_TRUE(with([](FgStatus &s) { s.usedN = 2; }));
+	EXPECT_TRUE(with([](FgStatus &s) { s.mismatch = true; }));
+	EXPECT_TRUE(with([](FgStatus &s) { s.earlyForcedLate = true; }));
+	EXPECT_TRUE(with([](FgStatus &s) { s.clamped = true; }));
+	EXPECT_TRUE(with([](FgStatus &s) { s.smoothMotionHint = true; }));
+	EXPECT_TRUE(with([](FgStatus &s) { s.layout = FgLayout::Settling; }));
+	EXPECT_TRUE(with([](FgStatus &s) { s.layout = FgLayout::AsyncNoReflex; }));
+	EXPECT_TRUE(with([](FgStatus &s) { s.source = FgSource::User; }));
+	// Not: what changes nothing about the cap.
+	EXPECT_FALSE(with([](FgStatus &s) { s.oscillating = true; }));
+	EXPECT_FALSE(with([](FgStatus &s) { s.reflex = true; }));
+	EXPECT_FALSE(with([](FgStatus &s) { s.presentPaced = true; })) << "comes with a count of 2 or more, which is";
+	EXPECT_FALSE(with([](FgStatus &s) { s.explicitN = true; })) << "off by hand: the setting text says so";
+	EXPECT_FALSE(with([](FgStatus &s) { s.source = FgSource::Hint; }));
+	EXPECT_FALSE(with([](FgStatus &s) { s.source = FgSource::Carried; }));
+	EXPECT_FALSE(with([](FgStatus &s) { s.layout = FgLayout::SyncBurst; s.conf = FgConf::High; }));
+	// Nothing is notable in a word the layer did not write.
+	FgStatus invalid;
+	invalid.notApplied = invalid.mismatch = invalid.clamped = true;
+	invalid.usedN = 3;
+	EXPECT_FALSE(fgStatusNotable(invalid));
+
+	// Switched off by hand, the cap is as without frame generation: a count under way or a presenter thread is no
+	// news then. What contradicts the setting still is.
+	for (const FgLayout layout : { FgLayout::Settling, FgLayout::AsyncNoReflex })
+	{
+		FgStatus off = plain();
+		off.explicitN = true;
+		off.layout = layout;
+		off.seenS = 0;
+		EXPECT_FALSE(fgStatusNotable(off)) << uint32_t(layout);
+		EXPECT_EQ(describeFgShort(off), "") << uint32_t(layout);
+		off.seenS = 2;
+		off.mismatch = true;
+		EXPECT_TRUE(fgStatusNotable(off)) << uint32_t(layout);
+		EXPECT_EQ(describeFgShort(off), ", fg off / 2x seen") << uint32_t(layout);
+		off.mismatch = false;
+		off.notApplied = true;
+		EXPECT_TRUE(fgStatusNotable(off)) << uint32_t(layout);
+		EXPECT_EQ(describeFgShort(off), ", fg: cap not applied") << uint32_t(layout);
+		// A multiplier above 1 set by hand does not hide the count under way.
+		FgStatus two = plain();
+		two.explicitN = true;
+		two.usedN = 2;
+		two.layout = layout;
+		EXPECT_TRUE(fgStatusNotable(two)) << uint32_t(layout);
+	}
+	// The same for Smooth Motion's multiplier that cannot be read: "set the multiplier" is answered by "off".
+	for (const FgLayout layout : { FgLayout::None, FgLayout::Above, FgLayout::Unknown })
+	{
+		FgStatus off = plain();
+		off.explicitN = true;
+		off.layout = layout;
+		off.smoothMotionHint = true;
+		EXPECT_FALSE(fgStatusNotable(off)) << uint32_t(layout);
+		EXPECT_EQ(describeFgShort(off), "") << uint32_t(layout);
+		off.explicitN = false;
+		EXPECT_TRUE(fgStatusNotable(off)) << uint32_t(layout);
+	}
+}
+
+TEST(FgStatus, ShortForm)
+{
+	const auto with = [](FgLayout layout, uint32_t usedN, uint32_t seenS, bool explicitN) {
+		FgStatus s;
+		s.valid = true;
+		s.layout = layout;
+		s.usedN = usedN;
+		s.seenS = seenS;
+		s.explicitN = explicitN;
+		return s;
+	};
+	// After a text that does not name the setting (the overlay's cap line), and after one that does (`presentmon
+	// list`: "..., fg 3x; in force ..."): there only what the layer adds.
+	FgStatus s = with(FgLayout::SyncBurst, 2, 2, false);
+	EXPECT_EQ(describeFgShort(s), ", fg auto (2x)");
+	EXPECT_EQ(describeFgShort(s, false), ", fg auto (2x)");
+	s = with(FgLayout::SyncBurst, 2, 2, true);
+	EXPECT_EQ(describeFgShort(s), ", fg 2x");
+	EXPECT_EQ(describeFgShort(s, true), "");
+	s = with(FgLayout::SyncBurst, 3, 2, true);
+	s.mismatch = true;
+	EXPECT_EQ(describeFgShort(s), ", fg 3x set / 2x seen");
+	EXPECT_EQ(describeFgShort(s, true), ", 2x seen");
+	s.seenS = 3;   // the layout is what disagrees, not the number
+	EXPECT_EQ(describeFgShort(s), ", fg 3x");
+	EXPECT_EQ(describeFgShort(s, true), "");
+	s = with(FgLayout::SyncBurst, 3, 1, true);
+	s.mismatch = true;
+	EXPECT_EQ(describeFgShort(s), ", fg 3x") << "one present per game frame seen is not a multiplier seen";
+	s = with(FgLayout::None, 1, 1, true);
+	EXPECT_EQ(describeFgShort(s), "");
+	EXPECT_EQ(describeFgShort(s, true), "");
+	s = with(FgLayout::SyncBurst, 1, 2, true);
+	EXPECT_EQ(describeFgShort(s), ", fg off / 2x seen");
+	EXPECT_EQ(describeFgShort(s, true), ", 2x seen");
+	s = with(FgLayout::Settling, 3, 0, true);
+	EXPECT_EQ(describeFgShort(s), ", fg settling");
+	EXPECT_EQ(describeFgShort(s, true), ", fg settling") << "the setting text does not say that";
+	s.notApplied = true;
+	EXPECT_EQ(describeFgShort(s, true), ", fg: cap not applied");
+	// The layout "above" set by hand against a count.
+	s = with(FgLayout::Above, 1, 2, false);
+	s.source = FgSource::User;
+	s.mismatch = true;
+	EXPECT_EQ(describeFgShort(s), ", fg 1x / 2x seen");
+	s.mismatch = false;
+	EXPECT_EQ(describeFgShort(s), "");
+	s = with(FgLayout::Above, 1, 2, false);
+	s.mismatch = true;   // not set by hand
+	EXPECT_EQ(describeFgShort(s), "");
+	// With a multiplier set as well, the count contradicts the layout even when the numbers agree.
+	s = with(FgLayout::Above, 2, 2, true);
+	s.source = FgSource::User;
+	s.mismatch = true;
+	EXPECT_EQ(describeFgShort(s), ", fg 2x set / 2x seen");
+	EXPECT_EQ(describeFgShort(s, true), ", 2x seen");
+	s.seenS = 3;
+	EXPECT_EQ(describeFgShort(s), ", fg 2x set / 3x seen");
+	s.seenS = 1;   // nothing generated counted: no contradiction
+	s.mismatch = false;
+	EXPECT_EQ(describeFgShort(s), ", fg 2x");
+	EXPECT_EQ(describeFgShort(s, true), "");
+	// Smooth Motion with no multiplier set: what the user has to do. Not once one is set, in use or switched off.
+	for (const FgLayout layout : { FgLayout::None, FgLayout::Above })
+	{
+		s = with(layout, 1, 1, false);
+		EXPECT_EQ(describeFgShort(s), "") << uint32_t(layout);
+		s.smoothMotionHint = true;
+		EXPECT_EQ(describeFgShort(s), ", fg: set multiplier") << uint32_t(layout);
+		s.explicitN = true;
+		EXPECT_EQ(describeFgShort(s), "") << uint32_t(layout);
+		s.usedN = 2;
+		EXPECT_EQ(describeFgShort(s), ", fg 2x") << uint32_t(layout);
+		EXPECT_EQ(describeFgShort(s, true), "") << uint32_t(layout);
+	}
+	s = with(FgLayout::SyncBurst, 2, 2, false);   // a generator counted at the layer: its number, not the hint
+	s.smoothMotionHint = true;
+	EXPECT_EQ(describeFgShort(s), ", fg auto (2x)");
+	s = with(FgLayout::Unknown, 1, 0, false);     // layer order unknown: the long form gives no advice either
+	s.smoothMotionHint = true;
+	EXPECT_EQ(describeFgShort(s), "");
+	// Nothing from a word the layer did not write.
+	FgStatus invalid = with(FgLayout::SyncBurst, 2, 2, false);
+	invalid.valid = false;
+	EXPECT_EQ(describeFgShort(invalid), "");
+	EXPECT_EQ(describeFgShort(invalid, true), "");
+}
+
+TEST(FgStatus, NotAppliedReasons)
+{
+	FgStatus s;
+	s.valid = true;
+	s.notApplied = true;
+	s.why = FgWhy::NoTicks;
+	// Without a multiplier set, both it and the layout are missing; with one, only the layout.
+	EXPECT_NE(fgNotAppliedReason(s).find("set the multiplier and that layout by hand"), std::string::npos);
+	s.explicitN = true;
+	s.usedN = 2;
+	EXPECT_EQ(fgNotAppliedReason(s).find("set the multiplier"), std::string::npos) << fgNotAppliedReason(s);
+	EXPECT_NE(fgNotAppliedReason(s).find("where the generator sits is not known"), std::string::npos);
+	EXPECT_NE(fgNotAppliedReason(s).find("set that layout by hand"), std::string::npos);
+	// The layout set by hand (below-sync without Reflex calls): the layout is known, the calls are what is missing.
+	s.source = FgSource::User;
+	s.layout = FgLayout::SyncBurst;
+	for (const bool explicitN : { true, false })
+	{
+		s.explicitN = explicitN;
+		const std::string why = fgNotAppliedReason(s);
+		EXPECT_EQ(why.find("not known"), std::string::npos) << why;
+		EXPECT_EQ(why.find("by hand)"), std::string::npos) << why;
+		EXPECT_NE(why.find("layout set by hand needs the game's Reflex calls"), std::string::npos) << why;
+		EXPECT_NE(why.find("the game's own limiter"), std::string::npos) << why;
+	}
+	s.source = FgSource::Observed;
+	s.explicitN = true;
+	s.why = FgWhy::ReflexOff;
+	EXPECT_EQ(fgNotAppliedReason(s), "no safe place to wait at the present, and Reflex use is turned off");
+	s.why = FgWhy::ReflexRejected;
+	EXPECT_EQ(fgNotAppliedReason(s),
+	          "no safe place to wait at the present, and the driver did not take the Reflex interval");
+	// Every reason has a text of its own.
+	std::set<std::string> texts;
+	for (uint32_t why = 0; why <= uint32_t(FgWhy::Settling); why++)
+	{
+		s.why = FgWhy(why);
+		EXPECT_TRUE(texts.insert(fgNotAppliedReason(s)).second) << why;
+	}
+}
+
+TEST(FgStatus, DescribeLayouts)
+{
+	const auto with = [](FgLayout layout, uint32_t usedN, uint32_t seenS, FgSource source = FgSource::Observed) {
+		FgStatus s;
+		s.valid = true;
+		s.layout = layout;
+		s.usedN = usedN;
+		s.seenS = seenS;
+		s.source = source;
+		return s;
+	};
+
+	// Settling: the count is under way, or there is nothing to count with (then the reason is in the text).
+	FgStatus s = with(FgLayout::Settling, 1, 0);
+	EXPECT_EQ(describeFgStatus(s), "settling (counting presents per game frame), using 1x, waits in the present suppressed");
+	s.why = FgWhy::NoTicks;
+	EXPECT_EQ(describeFgStatus(s), "not counted (no Reflex calls), using 1x, waits in the present suppressed");
+	s.why = FgWhy::StaleTicks;
+	EXPECT_EQ(describeFgStatus(s),
+	          "not counted (the game's Reflex calls stopped), using 1x, waits in the present suppressed");
+	s.notApplied = true;
+	EXPECT_EQ(fgNotAppliedReason(s), "the game's Reflex calls stopped (frame generation off now? set the multiplier to off)");
+	s.why = FgWhy::Settling;
+	EXPECT_EQ(fgNotAppliedReason(s), "presents per game frame not settled yet");
+	s = with(FgLayout::Settling, 3, 0);
+	s.explicitN = true;
+	EXPECT_EQ(describeFgStatus(s), "settling (counting presents per game frame), using 3x, waits in the present suppressed")
+		<< "a multiplier set by hand is used while the count settles";
+
+	// A generator's presents from a thread of its own: evenly spaced, or handed over in bursts.
+	EXPECT_EQ(describeFgStatus(with(FgLayout::AsyncReflex, 2, 2)), "detected 2x (Reflex calls), using 2x");
+	s = with(FgLayout::Multi, 2, 2);
+	EXPECT_EQ(describeFgStatus(s), "detected 2x in bursts from another thread (Reflex calls), using 2x");
+	EXPECT_EQ(describeFgShort(s), ", fg auto (2x)");
+	EXPECT_TRUE(fgStatusNotable(s));
+	EXPECT_EQ(describeFgStatus(with(FgLayout::Multi, 3, 3, FgSource::Carried)),
+	          "detected 3x in bursts from another thread (carried over), using 3x");
+	for (const FgLayout layout : { FgLayout::AsyncReflex, FgLayout::Multi })
+	{
+		s = with(layout, 2, 2);
+		s.explicitN = true;
+		EXPECT_EQ(describeFgStatus(s), "set 2x (presents from another thread, paced through Reflex only)");
+		s = with(layout, 4, 2);
+		s.explicitN = s.mismatch = true;
+		EXPECT_EQ(describeFgStatus(s),
+		          "set 4x, 2x seen at the layer (presents from another thread, paced through Reflex only)");
+		// Not counted as a generator (yet): nothing about a multiplier that was never detected.
+		EXPECT_EQ(describeFgStatus(with(layout, 1, 0)),
+		          "presents from another thread, presents per game frame not counted yet, using 1x");
+		EXPECT_EQ(describeFgStatus(with(layout, 1, 1)),
+		          "presents from another thread, one present per game frame counted, using 1x");
+		EXPECT_FALSE(fgStatusNotable(with(layout, 1, 1))) << "one present per game frame: the plain cap, nothing to say";
+	}
+
+	// The layout "generator on its own thread" set by hand says so, with and without a count.
+	EXPECT_EQ(describeFgStatus(with(FgLayout::AsyncReflex, 2, 2, FgSource::User)),
+	          "detected 2x (Reflex calls), layout set by hand, using 2x");
+	EXPECT_EQ(describeFgStatus(with(FgLayout::AsyncReflex, 1, 0, FgSource::User)),
+	          "generator on its own thread (set by hand), presents per game frame not counted yet, using 1x");
+	s = with(FgLayout::AsyncReflex, 1, 1, FgSource::User);
+	EXPECT_EQ(describeFgStatus(s),
+	          "generator on its own thread (set by hand), one present per game frame counted, using 1x");
+	EXPECT_TRUE(fgStatusNotable(s)) << "a layout set by hand decides where the cap may wait: always shown";
+	EXPECT_EQ(describeFgShort(s), "") << "the overlay's cap line only names a multiplier";
+	s = with(FgLayout::None, 1, 1, FgSource::User);
+	EXPECT_EQ(describeFgStatus(s), "none detected, using 1x");
+	EXPECT_TRUE(fgStatusNotable(s));
+
+	// A presenter thread of a generator and no Reflex calls: found by its name, or set by hand.
+	s = with(FgLayout::AsyncNoReflex, 1, 0, FgSource::Hint);
+	EXPECT_EQ(describeFgStatus(s), "presenter thread of a frame generator, multiplier unknown");
+	EXPECT_TRUE(fgStatusNotable(s));
+	EXPECT_EQ(describeFgStatus(with(FgLayout::AsyncNoReflex, 1, 0, FgSource::User)),
+	          "generator on its own thread (set by hand), no Reflex calls, multiplier unknown");
+	EXPECT_EQ(describeFgStatus(with(FgLayout::AsyncNoReflex, 2, 2, FgSource::User)),
+	          "generator on its own thread (set by hand), no Reflex calls, using 2x");
+	s = with(FgLayout::AsyncNoReflex, 2, 0);
+	s.explicitN = true;
+	EXPECT_EQ(describeFgStatus(s), "set 2x (presenter thread, no Reflex)");
+	s.notApplied = true;
+	s.why = FgWhy::AsyncNoReflex;
+	EXPECT_NE(fgNotAppliedReason(s).find("use the game's own limiter at cap / multiplier"), std::string::npos);
+
+	// Nothing to tell from.
+	EXPECT_EQ(describeFgStatus(with(FgLayout::Unknown, 1, 0)), "unknown (no Reflex calls), using 1x");
+	EXPECT_FALSE(fgStatusNotable(with(FgLayout::Unknown, 1, 0)));
+	s = with(FgLayout::Unknown, 2, 0);
+	s.explicitN = true;
+	EXPECT_EQ(describeFgStatus(s), "set 2x (layout unknown)");
+	s.notApplied = true;
+	EXPECT_EQ(fgNotAppliedReason(s), "no safe place to wait") << "no reason given: still a sentence";
+
+	// What is appended.
+	s = with(FgLayout::SyncBurst, 2, 2);
+	s.earlyForcedLate = s.clamped = s.oscillating = true;
+	EXPECT_EQ(describeFgStatus(s),
+	          "detected 2x (Reflex calls), using 2x; front edge and predictive placement not possible, async used; "
+	          "cap / multiplier below 1 fps, paced at 1 fps; count unstable");
 }
 
 TEST(Segment, CapControlSeqlock)
@@ -234,17 +770,20 @@ TEST(Segment, CapControlSeqlock)
 
 	// Two writers and a reader at once: every snapshot is one writer's whole setting, never a mix.
 	std::atomic<bool> stop{false};
-	auto writer = [&](uint32_t mode, uint32_t fps, uint32_t placement, uint32_t flags) {
+	auto writer = [&](uint32_t mode, uint32_t fps, uint32_t placement, uint32_t flags, uint32_t fg) {
+		// The layout follows the multiplier here, so a snapshot that mixes two writers shows in it too.
 		CapControl c = {};
 		c.mode = mode;
 		c.fpsMilli = fps;
 		c.placement = placement;
 		c.flags = flags;
+		c.fgMultiplier = fg;
+		c.fgLayout = fg ? uint32_t(CapFgLayout::BelowSync) : uint32_t(CapFgLayout::Auto);
 		while (!stop.load())
 			writeCapControl(seg, c);
 	};
-	std::thread a(writer, uint32_t(CapMode::Fixed), 60000u, 0u, 0u);
-	std::thread b(writer, uint32_t(CapMode::Auto), 200000u, 1u, uint32_t(kCapNoReflex));
+	std::thread a(writer, uint32_t(CapMode::Fixed), 60000u, 0u, 0u, 2u);
+	std::thread b(writer, uint32_t(CapMode::Auto), 200000u, 1u, uint32_t(kCapNoReflex), 0u);
 	uint64_t consistent = 0, mixed = 0;
 	const uint64_t until = monotonicNs() + 200'000'000;
 	while (monotonicNs() < until)
@@ -253,9 +792,10 @@ TEST(Segment, CapControlSeqlock)
 		if (!tryReadCapSettings(seg, &c))
 			continue;
 		consistent++;
-		const bool isA = c.mode == uint32_t(CapMode::Fixed) && c.fpsMilli == 60000 && c.placement == 0 && c.flags == 0;
+		const bool isA = c.mode == uint32_t(CapMode::Fixed) && c.fpsMilli == 60000 && c.placement == 0 && c.flags == 0 &&
+		                 c.fgMultiplier == 2 && c.fgLayout == uint32_t(CapFgLayout::BelowSync);
 		const bool isB = c.mode == uint32_t(CapMode::Auto) && c.fpsMilli == 200000 && c.placement == 1 &&
-		                 c.flags == uint32_t(kCapNoReflex);
+		                 c.flags == uint32_t(kCapNoReflex) && c.fgMultiplier == 0 && c.fgLayout == 0;
 		const bool isFirst = c.fpsMilli == 90000;
 		if (!isA && !isB && !isFirst)
 			mixed++;

@@ -2,8 +2,9 @@
 """Scenario 13: the layer's frame cap (src/layer/frame_limiter.hpp, docs/ARCHITECTURE.md "Frame caps").
 
 Checks (any desktop):
-  - native Vulkan, late and early placement: the cap holds the rate on the app's own clock, and the wait sits
-    inside the present call;
+  - native Vulkan, back edge (late), front edge (early) and predictive placement: the cap holds the rate on the
+    app's own clock; a back edge wait sits inside the present call, a front edge wait before the record's present
+    start (as RivaTuner's front edge wait comes before Present() for PresentMon on Windows);
   - `presentmon cap` changes the cap of a running app within a frame, `presentmon cap status` reports it;
   - Reflex (vk_truth --ll2): the cap goes into the driver's frame interval (VK_NV_low_latency2), nothing waits at
     the present, the app's own sleep does the waiting.
@@ -11,6 +12,8 @@ Checks (any desktop):
 Comparisons (an otherwise idle machine; print a table, assert only what the design promises), every method at the
 same target rate:
   - native vk_truth, windowed (fixed refresh): app cap, layer late/early, MangoHud late/early, uncapped;
+  - sync modes with uneven CPU work (1-5 ms per frame): back edge, front edge and predictive edge sync, native and
+    under DXVK: present-interval spread, 1 % / 0.1 % lows, frame start to present and to first pixel;
   - Reflex vk_truth: the app's own LL2 interval, the layer through LL2, the layer at the present, MangoHud;
   - D3D11 under Proton/DXVK (needs what test_proton needs): the game's cap, layer late/early, DXVK_FRAME_RATE,
     MangoHud late/early;
@@ -54,6 +57,20 @@ def stats(xs):
     m = sum(xs) / len(xs)
     return {"n": len(xs), "mean": m, "sd": math.sqrt(sum((x - m) ** 2 for x in xs) / len(xs)), "p1": pct(xs, 1),
             "p50": med(xs), "p95": pct(xs, 95), "p99": pct(xs, 99)}
+
+
+def lows(frame_ms):
+    """Average fps and the 1 % / 0.1 % lows: 1000 / mean of the slowest ceil(p * n) frames (at least one), the
+    definition of pml/metrics/summary.hpp (the overlay, the GUI)."""
+    xs = sorted((x for x in frame_ms if x > 0), reverse=True)
+    if not xs:
+        nan = float("nan")
+        return nan, nan, nan
+
+    def low(p):
+        k = max(1, math.ceil(p * len(xs)))
+        return 1000.0 / (sum(xs[:k]) / k)
+    return 1000.0 / (sum(xs) / len(xs)), low(0.01), low(0.001)
 
 
 def rusage_ms(stdout):
@@ -109,6 +126,41 @@ def native_metrics(run, target):
             "in_present_ms": med(trim(run.truth_in_present_ms(), 0.1)), "shown": float(lat["n"])}
 
 
+def native_start_to_present_ms(run):
+    """Frame start (vk_truth's cpu_start) to the record's present start (after a front edge wait: when the frame
+    went to the driver), per frame: how old the frame's input is when it is presented."""
+    pre = [t["present_pre_ns"] for t in run.truth]
+    out = []
+    for r in run.rows:
+        t = num(r.get("TimeInQPC"))
+        if t is None:
+            continue
+        t = int(t)
+        i = bisect.bisect_right(pre, t) - 1
+        if i >= 0 and run.truth[i]["present_pre_ns"] <= t <= run.truth[i]["present_post_ns"]:
+            out.append((t - run.truth[i]["cpu_start_ns"]) / 1e6)
+    return out
+
+
+def steady(xs):
+    """The second half of a series without its last 5 %: predictive edge sync's lead converges over its first
+    seconds (half a step per one-second window)."""
+    n = len(xs)
+    return xs[n // 2:n - n // 20] if n >= 20 else xs
+
+
+def edge_metrics(run, target):
+    """Sync-mode comparison: the present intervals the overlay and the GUI see (MsBetweenPresents, first and last
+    10 % dropped), their lows and spread over the whole run, and latency once predictive's lead has converged."""
+    bp = trim(col(run.rows, "MsBetweenPresents"), 0.1)
+    s = stats(bp)
+    avg, low1, low01 = lows(bp)
+    lat = stats(steady(native_latency_ms(run)))
+    age = stats(steady(native_start_to_present_ms(run)))
+    return {"fps": avg, "low1_fps": low1, "low01_fps": low01, "sd_ms": s["sd"], "spread_ms": s["p99"] - s["p1"],
+            "start_to_present_ms": age["p50"], "lat_ms": lat["p50"], "lat95_ms": lat["p95"]}
+
+
 def aggregate(samples):
     """Median of each metric over the repetitions."""
     keys = samples[0].keys()
@@ -139,22 +191,46 @@ class Cap(pt.LiveCase):
         self.assertRun(run)
         return run
 
-    def test_native_cap_late_and_early(self):
-        """90 fps on a mailbox window: the rate within 0.1 % on the app's clock, steady intervals, the wait inside the
-        present call (MsInPresentAPI), the status line in the layer's log."""
-        for placement in ("late", "early"):
-            run = self.run_native(NATIVE_APP, layer_cap(90, placement))
+    def test_native_cap_placements(self):
+        """90 fps on a mailbox window, async (late), back edge, front edge (early) and predictive: the rate within 0.1 %
+        on the app's clock, steady intervals, the status line in the layer's log. An async / back edge wait is inside
+        the present call (MsInPresentAPI); a front edge wait comes before the record's present start (MsBetweenPresents still
+        steady, MsInPresentAPI short), as RivaTuner's front edge wait comes before Present() for PresentMon.
+        Predictive: the frame starts just in time for its slot (its start delayed inside the previous call)."""
+        for placement, via in (("late", "present wait (late)"), ("back", "present wait (late), back edge sync"),
+                               ("early", "present wait (early)"), ("predictive", "predictive edge sync")):
+            predictive = placement == "predictive"
+            run = self.run_native(NATIVE_APP, layer_cap(90, placement), seconds=8 if predictive else 3)
             m = native_metrics(run, 90.0)
+            if predictive:
+                # The app's own frame steps once the lead has converged (while it converges, each step is up to T/64
+                # longer: the frames start later and later, which the rate on the app's clock counts).
+                s = stats(steady(run.truth_intervals_ms()))
+                m.update(fps=1000.0 / s["mean"], err_pct=(1000.0 / s["mean"] / 90.0 - 1.0) * 100.0, sd_ms=s["sd"])
+                steps = run.truth_intervals_ms()[10:]
+                self.assertLess(max(abs(x - 1000.0 / 90.0) for x in steps), 0.6,
+                                "no single long frame step while the lead converges")
             bp = med(trim(col(run.rows, "MsBetweenPresents"), 0.1))
-            in_api = med(trim(col(run.rows, "MsInPresentAPI"), 0.1))
+            in_api = med(steady(col(run.rows, "MsInPresentAPI")))
+            age = med(steady(native_start_to_present_ms(run)))
             show("cap 90 %s" % placement, fps=m["fps"], err_pct=m["err_pct"], sd_ms=m["sd_ms"],
-                 spread_ms=m["spread_ms"], bp_ms=bp, in_present_api_ms=in_api, latency_ms=m["lat_ms"])
+                 spread_ms=m["spread_ms"], bp_ms=bp, in_present_api_ms=in_api, start_to_present_ms=age,
+                 latency_ms=m["lat_ms"])
             self.assertIn("frame cap: 90.000 fps on swapchain", run.stderr, run.describe())
-            self.assertIn("via present wait (%s)" % placement, run.stderr, run.describe())
+            self.assertIn("via %s" % via, run.stderr, run.describe())
             self.assertLess(abs(m["err_pct"]), 0.1, "rate on the app's clock")
             self.assertLess(m["sd_ms"], 0.15, "interval jitter")
             self.assertAlmostEqual(bp, 1000.0 / 90.0, delta=0.05)
-            self.assertGreater(in_api, 7.0, "the wait is inside the present call")
+            if placement in ("late", "back"):
+                self.assertGreater(in_api, 7.0, "the async / back edge wait is inside the present call")
+            elif placement == "early":
+                self.assertLess(in_api, 3.0, "the front edge wait comes before the present")
+                self.assertGreater(age, 7.0, "front edge: the frame waits for its slot")
+            else:
+                # 1 ms of work: the frame starts just in time (lead = its work + 0.2 ms + 1/8), the delay of its
+                # start is inside the previous present call.
+                self.assertLess(age, 3.0, "predictive: the frame starts just in time for its slot")
+                self.assertGreater(in_api, 7.0, "the frame-start delay is inside the present call")
 
     def test_live_change_from_the_cli(self):
         """60 fps from the environment, then `presentmon cap 120`, `status`, `off` while the app runs."""
@@ -184,7 +260,7 @@ class Cap(pt.LiveCase):
         self.assertEqual(set(marks), {"120", "status", "off"}, "the CLI ran while the app did\n" + run.describe())
         for step, (_, _, rc, out) in marks.items():
             self.assertEqual(rc, 0, "presentmon cap %s: %s" % (step, out))
-        self.assertIn("in force: 120.000 fps via present wait (late)", marks["status"][3])
+        self.assertIn("cap 120.000 fps, async; in force: 120.000 fps via wait after the present", marks["status"][3])
         start = run.truth[0]["present_pre_ns"]
         a = interval_window(run, start + 300_000_000, marks["120"][0] - 50_000_000)
         b = interval_window(run, marks["120"][1] + 100_000_000, marks["off"][0] - 50_000_000)
@@ -214,15 +290,22 @@ class Cap(pt.LiveCase):
         self.assertGreater(sleep, 5.0, "the app's latency sleep holds the frame")
 
 
-    def test_early_placement_never_uses_reflex(self):
+    def test_early_placement_waits_at_the_present(self):
         """A Reflex app with placement early: the cap waits at the present (evenly spaced presents), not in the
-        Reflex interval, which spaces only the frames' starts."""
+        Reflex interval, which spaces only the frames' starts.  Only the app's first 16 frames go through the Reflex
+        interval: until then the layer cannot know that no frame generator presents (docs/ARCHITECTURE.md, "Before
+        the first window"), and an early wait would sit between a generator's presents."""
         run = self.run_native(["--ll2"] + NATIVE_APP, layer_cap(TARGET, "early"))
         m = native_metrics(run, TARGET)
         show("cap 100 early with Reflex in the app", fps=m["fps"], sd_ms=m["sd_ms"], in_present_ms=m["in_present_ms"])
-        self.assertIn("via present wait (early)", run.stderr, run.describe())
-        self.assertNotIn("via Reflex interval", run.stderr)
+        methods = [line.split(" via ", 1)[1] for line in run.stderr.splitlines()
+                   if "frame cap:" in line and " via " in line]
+        self.assertTrue(methods, run.describe())
+        self.assertEqual(methods[-1].strip(), "present wait (early)", run.describe())
+        for method in methods[:-1]:
+            self.assertIn("settling", method, "the Reflex interval only while nothing is counted\n" + run.describe())
         self.assertLess(abs(m["err_pct"]), 0.1, "the layer's own grid holds the rate exactly")
+        self.assertGreater(m["in_present_ms"], 5.0, "the wait is inside the present call")
 
 
 @pt.not_on_shared_desktop("cap comparisons measure timing and need an otherwise idle machine")
@@ -258,6 +341,68 @@ class CapCompare(pt.LiveCase):
         # against the app's own cap.
         self.assertLess(late["lat_ms"] - app["lat_ms"], 1.0, "late placement adds no latency on native Vulkan")
 
+    def test_native_edges(self):
+        """Uneven CPU work (1-5 ms per frame) at 100 fps: async passes the work's variation to the present
+        intervals (back edge sync does the same: it differs only after a hitch, test_native_hitches); front edge and predictive keep them on the grid (lows close to the average); predictive presents
+        a younger frame than front edge (frame start to present ~ the longest work + margin instead of a whole
+        interval)."""
+        configs = [
+            ("app cap", ["--fps", "%g" % TARGET], {}),
+            ("async", [], layer_cap(TARGET, "async")),
+            ("front edge", [], layer_cap(TARGET, "front")),
+            ("predictive", [], layer_cap(TARGET, "predictive")),
+        ]
+        reps = int(os.environ.get("PML_E2E_CAP_REPS", "3"))
+        samples = {name: [] for name, _, _ in configs}
+        for _ in range(reps):
+            for name, app, env in configs:
+                run = pt.run_scenario(["--seconds", "12"] + app + NATIVE_APP + ["--jitter-ms", "4"], env_extra=env)
+                self.need(run)
+                self.assertRun(run)
+                samples[name].append(edge_metrics(run, TARGET))
+        results = [(name, aggregate(samples[name])) for name, _, _ in configs]
+        table("sync modes, native Vulkan, mailbox window, work 1-5 ms, target %.0f fps (median of %d runs)"
+              % (TARGET, reps), results,
+              ("fps", "low1_fps", "low01_fps", "sd_ms", "spread_ms", "start_to_present_ms", "lat_ms", "lat95_ms"))
+        r = dict(results)
+        back, front, pred = r["async"], r["front edge"], r["predictive"]
+        for name, m in (("front edge", front), ("predictive", pred)):
+            self.assertLess(m["sd_ms"], 0.3, "%s: presents on the grid" % name)
+            self.assertGreater(m["low1_fps"], 0.95 * m["fps"], "%s: 1 %% low close to the average" % name)
+        self.assertGreater(back["sd_ms"], 3 * pred["sd_ms"], "async: the work's variation shows")
+        self.assertLess(pred["start_to_present_ms"], front["start_to_present_ms"] - 2.0,
+                        "predictive presents a younger frame than front edge")
+
+    def test_native_hitches(self):
+        """A 15 ms frame every 50 frames at 100 fps (vk_truth --stutter-every 50 --stutter-ms 14): async lets the
+        frame after a hitch start at once and carries on from there, so the frames' phase on the clock moves with
+        every hitch; back edge sync makes it wait for the clock's next tick (a 20 ms step instead of 15), so the phase
+        stays."""
+        T = 1000.0 / TARGET
+        results = []
+        for name, placement in (("async", "async"), ("back edge", "back")):
+            run = pt.run_scenario(["--seconds", "8"] + NATIVE_APP + ["--stutter-every", "50", "--stutter-ms", "14"],
+                                  env_extra=layer_cap(TARGET, placement))
+            self.need(run)
+            self.assertRun(run)
+            starts = [t["cpu_start_ns"] for t in run.truth]
+            steps = [(starts[i] - starts[i - 1]) / 1e6 for i in range(1, len(starts))]
+            hitch = [steps[i] for i in range(100, len(steps)) if steps[i] > 1.3 * T]
+            # Phase of the frame starts against the first steady frame's, folded into (-T/2, T/2].
+            ref = starts[60]
+            phase = [((s - ref) / 1e6 + T / 2) % T - T / 2 for s in starts[60:]]
+            m = {"hitches": float(len(hitch)), "hitch_step_ms": med(hitch) if hitch else float("nan"),
+                 "phase_spread_ms": max(phase) - min(phase), "lat_ms": med(steady(native_latency_ms(run)))}
+            results.append((name, m))
+        table("hitches: 15 ms every 50 frames, target %.0f fps" % TARGET, results,
+              ("hitches", "hitch_step_ms", "phase_spread_ms", "lat_ms"))
+        r = dict(results)
+        self.assertGreater(r["async"]["hitches"], 5)
+        self.assertAlmostEqual(r["async"]["hitch_step_ms"], 15.0, delta=1.0)
+        self.assertAlmostEqual(r["back edge"]["hitch_step_ms"], 20.0, delta=0.5)
+        self.assertLess(r["back edge"]["phase_spread_ms"], 0.5, "back edge: frames keep one phase")
+        self.assertGreater(r["async"]["phase_spread_ms"], 3.0, "async: the phase moves with each hitch")
+
     def test_reflex(self):
         self.compare("native Vulkan with Reflex (VK_NV_low_latency2)", [
             ("app LL2 interval", ["--ll2-interval-us", "%d" % round(1e6 / TARGET)], {}),
@@ -266,11 +411,13 @@ class CapCompare(pt.LiveCase):
             ("MangoHud late", ["--ll2"], mango("late")),
         ], NATIVE_APP, TARGET)
 
-    def dxvk_compare(self, title, sync, configs, d3d12=False, reps=None):
+    def dxvk_compare(self, title, sync, configs, d3d12=False, reps=None, seconds=6, steady_part=False):
         """D3D11 (DXVK) or D3D12 (vkd3d-proton) truth app under Proton, `reps` runs per config (PML_E2E_CAP_REPS,
         default 1), medians.  Latency is from the game thread's frame start (D3D11: after the game's own cap wait;
         D3D12, which has no CPU work: its Present() call) to the first pixel.  Returns {name: metrics} with
-        "method" = the layer's last 'frame cap: ... via ...' log line of that config."""
+        "method" = the layer's last 'frame cap: ... via ...' log line of that config.  steady_part: also the lows,
+        and the latency, from the converged part only (steady(): predictive edge sync's lead converges over its first
+        seconds; under DXVK the convergence costs one late frame, once)."""
         import test_proton as tp
         if d3d12:
             if not tp.PROTON12 or not os.path.isfile(tp.EXE12):
@@ -289,12 +436,12 @@ class CapCompare(pt.LiveCase):
                 if d3d12:
                     saved, tp.PROTON = tp.PROTON, tp.PROTON12
                     try:
-                        run = tp.run_proton(tag, ["--seconds", "6", "--sync", str(sync)] + app, env_extra=env,
-                                            exe=tp.EXE12)
+                        run = tp.run_proton(tag, ["--seconds", str(seconds), "--sync", str(sync)] + app,
+                                            env_extra=env, exe=tp.EXE12)
                     finally:
                         tp.PROTON = saved
                 else:
-                    run = tp.run_proton(tag, ["--seconds", "6", "--sync", str(sync), "--cpu-ms", "1"] + app,
+                    run = tp.run_proton(tag, ["--seconds", str(seconds), "--sync", str(sync), "--cpu-ms", "1"] + app,
                                         env_extra=env)
                 if pt.displays_asleep():
                     self.skipTest("displays went to sleep (DPMS Off) during the run")
@@ -305,24 +452,33 @@ class CapCompare(pt.LiveCase):
                     show("proton window", window=run.window.replace(" ", "_") or "unknown")
                 a = tp.Aligned(run)
                 game = stats(trim(tp.truth_intervals(run), 0.1))
-                pres = stats(trim([(a.start[k] - a.start[k - 1]) / 1e6 for k in range(1, a.n)], 0.1))
+                all_ms = [(a.start[k] - a.start[k - 1]) / 1e6 for k in range(1, a.n)]
+                pres_ms = trim(all_ms, 0.1)
+                pres = stats(pres_ms)
+                _, low1, low01 = lows(pres_ms)
+                _, steady_low1, steady_low01 = lows(steady(all_ms))
                 base = "begin" if d3d12 else "work"
-                lat = stats(trim([(a.screen[k] - run.truth[k][base]) / 1e6 for k in range(a.n) if a.screen[k] > 0],
-                                 0.1))
+                lat_ms = [(a.screen[k] - run.truth[k][base]) / 1e6 for k in range(a.n) if a.screen[k] > 0]
+                lat = stats(steady(lat_ms) if steady_part else trim(lat_ms, 0.1))
                 for line in open(os.path.join(run.dir, "launcher.err"), errors="replace"):
                     if "frame cap:" in line and " via " in line:
                         methods[name] = line.split(" via ", 1)[1].strip()
                 samples[name].append({"fps": 1000.0 / game["mean"],
                                       "err_pct": (1000.0 / game["mean"] / TARGET - 1) * 100,
                                       "game_sd_ms": game["sd"], "present_sd_ms": pres["sd"],
+                                      "low1_fps": low1, "low01_fps": low01,
+                                      "steady_low1_fps": steady_low1, "steady_low01_fps": steady_low01,
                                       "in_present_ms": med(trim(tp.truth_in_present(run), 0.1)),
                                       "lat_ms": lat["p50"], "lat95_ms": lat["p95"]})
         results = [(name, aggregate(samples[name])) for name, _, _ in configs]
         for name, method in methods.items():
             show("%s method" % name, via=method.replace(" ", "_"))
         where = os.path.basename(tp.PROTON12) if d3d12 else "DXVK %s" % tp.dxvk_version(tp.PROTON)
-        table("%s, %s, target %.0f fps (median of %d runs)" % (title, where, TARGET, reps), results,
-              ("fps", "err_pct", "game_sd_ms", "present_sd_ms", "in_present_ms", "lat_ms", "lat95_ms"))
+        cols = ("fps", "err_pct", "game_sd_ms", "present_sd_ms", "low1_fps", "low01_fps", "in_present_ms", "lat_ms",
+                "lat95_ms")
+        if steady_part:
+            cols = cols[:6] + ("steady_low1_fps", "steady_low01_fps") + cols[6:]
+        table("%s, %s, target %.0f fps (median of %d runs)" % (title, where, TARGET, reps), results, cols)
         out = dict(results)
         for name, method in methods.items():
             out[name]["method"] = method
@@ -351,6 +507,27 @@ class CapCompare(pt.LiveCase):
         else:
             print("[measure] the frame-thread hold did not engage (DXVK without present timing?): %s"
                   % late.get("method"), flush=True)
+
+    def test_dxvk_edges(self):
+        """V-Sync off with uneven CPU work (1-5 ms per frame) under DXVK: async (the frame-thread hold), front edge
+        (a wait on DXVK's submit thread) and predictive (the hold delays the game's frame start, the submit thread
+        waits for the grid). Predictive's lead converges over about 6 s and drains a queued frame once on the way
+        (one late frame): its latency and steady lows are from the second half of the run."""
+        r = self.dxvk_compare("D3D11 under Proton/DXVK, V-Sync off, work 1-5 ms (steady: after 7 s)", 0, [
+            ("game cap", ["--fps", "%g" % TARGET, "--jitter-ms", "4"], {}),
+            ("async", ["--allow-uncapped", "--jitter-ms", "4"], layer_cap(TARGET, "async")),
+            ("front edge", ["--allow-uncapped", "--jitter-ms", "4"], layer_cap(TARGET, "front")),
+            ("predictive", ["--allow-uncapped", "--jitter-ms", "4"], layer_cap(TARGET, "predictive")),
+            ("DXVK_FRAME_RATE", ["--allow-uncapped", "--jitter-ms", "4"], {"DXVK_FRAME_RATE": "%g" % TARGET}),
+        ], seconds=14, steady_part=True)
+        for name in ("async", "front edge", "predictive"):
+            self.assertLess(abs(r[name]["err_pct"]), 0.3, name)
+        for name in ("front edge", "predictive"):
+            self.assertGreater(r[name]["steady_low01_fps"], 0.97 * TARGET, "%s: 0.1 %% low close to the cap" % name)
+        self.assertLess(r["predictive"]["present_sd_ms"], r["async"]["present_sd_ms"] / 3,
+                        "predictive spaces the presents more evenly than async")
+        self.assertLess(r["predictive"]["lat_ms"], r["front edge"]["lat_ms"] - 5.0,
+                        "predictive: the game's frame starts just in time, not two slots early")
 
     def test_dxvk_vsync(self):
         """V-Sync on (sync 1, FIFO). DXVK 3.1.1+ with present timing does not wait for FIFO presents, and its timing

@@ -202,12 +202,66 @@ def has_bom(path):
 
 
 def read_truth(path):
-    """vk_truth --log -> list of dict with int values (CLOCK_MONOTONIC ns)."""
+    """vk_truth --log -> list of dict with int values (CLOCK_MONOTONIC ns).  A --framegen log has extra columns
+    (kind, real_frame, present_seq_enter, present_seq_exit, present_tid, handoff_ns, dropped_before); a log without
+    --framegen does not have them, callers that need them use fg_rows()."""
     rows = []
     with open(path, "r", newline="") as f:
         for r in csv.DictReader(f):
             rows.append({k: int(v) for k, v in r.items()})
     return rows
+
+
+def fg_rows(truth):
+    """The truth rows of a --framegen run in the order the app called vkQueuePresentKHR (present_seq_enter; the
+    presenter thread of the async shape writes them in that order too, the sort only makes it certain).  Empty
+    when the log has no frame-generation columns."""
+    if not truth or "present_seq_enter" not in truth[0]:
+        return []
+    return sorted(truth, key=lambda r: r["present_seq_enter"])
+
+
+def fg_real(truth):
+    """Only the real frames (kind 0) of a --framegen run, in present order."""
+    return [r for r in fg_rows(truth) if r["kind"] == 0]
+
+
+def fg_groups(truth, m):
+    """Complete groups of one game frame: lists of m rows (generated 1..m-1 first, real last in the burst shape;
+    whatever the order, the rows of one real_frame), in present order.  Frames whose presents were cut short at
+    the start or the end of the run are left out."""
+    groups, cur = [], []
+    for r in fg_rows(truth):
+        if cur and r["real_frame"] != cur[0]["real_frame"]:
+            if len(cur) == m:
+                groups.append(cur)
+            cur = []
+        cur.append(r)
+    if len(cur) == m:
+        groups.append(cur)
+    return groups
+
+
+def pair_records(rows, truth):
+    """Pair the layer's present records (CSV rows with TimeInQPC, i.e. captured with --qpc_time) with the app's
+    presents of a --framegen run: a record belongs to the vkQueuePresentKHR call whose [present_pre, present_post]
+    contains its present start, the layer runs inside the call.  Returns (pairs, orphans): pairs = [(row, truth row)]
+    in the CSV's own order, orphans = records that sit in no call.  The records are NOT sorted by time here: the
+    layer must write them in the app's order, so a correct pairing has increasing present_seq_enter (a repeat is a
+    record twice for one present), with step 1 wherever the layer saw every present."""
+    t = fg_rows(truth)
+    pre = [r["present_pre_ns"] for r in t]
+    pairs, orphans = [], []
+    for r in rows:
+        if num(r.get("TimeInQPC")) is None:
+            continue
+        q = int(num(r["TimeInQPC"]))
+        i = bisect.bisect_right(pre, q) - 1
+        if i >= 0 and t[i]["present_pre_ns"] <= q <= t[i]["present_post_ns"]:
+            pairs.append((r, t[i]))
+        else:
+            orphans.append(r)
+    return pairs, orphans
 
 
 def col(rows, name):

@@ -7,6 +7,7 @@
 #include "livesession.hpp"
 #include "processmodel.hpp"
 
+#include <pml/fg_status.hpp>
 #include <stats.hpp>
 
 #include <QSignalSpy>
@@ -273,6 +274,64 @@ TEST(ProcessModel, OverlaySettersReachTheProducerSide)
 	// Unknown pid.
 	EXPECT_FALSE(model.setOverlayVisible(pid + 1000000, true));
 	EXPECT_FALSE(model.setOverlayScale(pid + 1000000, 1));
+}
+
+TEST(ProcessModel, CapFrameGenerationRolesAndSetter)
+{
+	FakeProducer p;
+	ASSERT_TRUE(p.ok()) << p.error();
+	ProcessModel model;
+	const int pid = p.pid();
+	ASSERT_GE(model.indexOfPid(pid), 0);
+	QSignalSpy changed(&model, &QAbstractItemModel::dataChanged);
+
+	EXPECT_TRUE(model.setCap(pid, int(pml::CapMode::Fixed), 120, 0, true, 3, 2));
+	pml::CapControl c = pml::readCapControl(p.segment());
+	EXPECT_EQ(c.fgMultiplier, 3u);
+	EXPECT_EQ(c.fgLayout, 2u);
+	QVariantMap m = model.get(model.indexOfPid(pid));
+	EXPECT_EQ(m["capFg"].toInt(), 3);
+	EXPECT_EQ(m["capFgLayout"].toInt(), 2);
+	EXPECT_EQ(m["capFgStatus"].toString(), QString());   // no status word: nothing to say
+	EXPECT_FALSE(m["capFgNotApplied"].toBool());
+	ASSERT_GT(changed.size(), 0);
+	const QList<int> roles = changed.last().at(2).value<QList<int>>();
+	EXPECT_TRUE(roles.contains(ProcessModel::CapFgRole));
+	EXPECT_TRUE(roles.contains(ProcessModel::CapFgLayoutRole));
+
+	// Out of range = 0 (automatic).
+	EXPECT_TRUE(model.setCap(pid, int(pml::CapMode::Fixed), 120, 0, true, int(pml::kCapMaxFgMultiplier) + 1, -1));
+	c = pml::readCapControl(p.segment());
+	EXPECT_EQ(c.fgMultiplier, 0u);
+	EXPECT_EQ(c.fgLayout, 0u);
+	EXPECT_TRUE(model.setCap(pid, int(pml::CapMode::Fixed), 120, 0, true, 2, int(pml::kCapMaxFgLayout) + 1));
+	EXPECT_EQ(pml::readCapControl(p.segment()).fgLayout, 0u);
+
+	// A status word shows up as text; a cap that is not applied says so and sets the flag.
+	pml::FgStatus st;
+	st.valid = true;
+	st.usedN = 2;
+	st.seenS = 2;
+	st.explicitN = true;
+	st.layout = pml::FgLayout::Above;
+	pml::writeFgStatus(p.segment(), pml::encodeFgStatus(st));
+	model.refresh();
+	m = model.get(model.indexOfPid(pid));
+	EXPECT_EQ(m["capFgStatus"].toString(), QString::fromStdString(pml::describeFgStatus(st)));
+	EXPECT_FALSE(m["capFgNotApplied"].toBool());
+
+	st.notApplied = true;
+	st.why = pml::FgWhy::AsyncNoReflex;
+	pml::writeFgStatus(p.segment(), pml::encodeFgStatus(st));
+	model.refresh();
+	m = model.get(model.indexOfPid(pid));
+	EXPECT_TRUE(m["capFgNotApplied"].toBool());
+	EXPECT_EQ(m["capFgStatus"].toString(),
+	          QString("cap not applied: ") + QString::fromStdString(pml::fgNotAppliedReason(st)));
+
+	pml::writeFgStatus(p.segment(), 0);
+	model.refresh();
+	EXPECT_EQ(model.get(model.indexOfPid(pid))["capFgStatus"].toString(), QString());
 }
 
 // ---- LiveSession ------------------------------------------------------------------------------

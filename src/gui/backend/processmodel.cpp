@@ -4,6 +4,7 @@
 #include "format.hpp"
 
 #include <pml/clock.hpp>
+#include <pml/fg_status.hpp>
 #include <pml/shm.hpp>
 
 #include <QVariantMap>
@@ -46,6 +47,9 @@ struct ProcessModel::Entry
 	bool capAvailable = false, capReflex = true;
 	int capMode = 0, capPlacement = 0, capMethod = 0, capVrr = 0;
 	double capFps = 0, capEffective = 0, capWaitMs = 0, capRefresh = 0;
+	int capFg = 0, capFgLayout = 0;
+	bool capFgNotApplied = false;
+	QString capFgStatus;
 
 	// Rate baseline.
 	uint64_t lastSeq = 0;
@@ -99,6 +103,10 @@ QHash<int, QByteArray> ProcessModel::roleNames() const
 		{CapWaitMsRole, "capWaitMs"},
 		{CapVrrRole, "capVrr"},
 		{CapRefreshRole, "capRefresh"},
+		{CapFgRole, "capFg"},
+		{CapFgLayoutRole, "capFgLayout"},
+		{CapFgStatusRole, "capFgStatus"},
+		{CapFgNotAppliedRole, "capFgNotApplied"},
 		{LayerVersionRole, "layerVersion"},
 	};
 }
@@ -139,6 +147,10 @@ QVariant ProcessModel::data(const QModelIndex &index, int role) const
 	case CapWaitMsRole: return e.capWaitMs;
 	case CapVrrRole: return e.capVrr;
 	case CapRefreshRole: return e.capRefresh;
+	case CapFgRole: return e.capFg;
+	case CapFgLayoutRole: return e.capFgLayout;
+	case CapFgStatusRole: return e.capFgStatus;
+	case CapFgNotAppliedRole: return e.capFgNotApplied;
 	case LayerVersionRole: return e.layerVersion;
 	default: return {};
 	}
@@ -281,6 +293,23 @@ void ProcessModel::updateEntry(Entry &e, uint64_t nowNs)
 	set(e.capWaitMs, double(cap.meanWaitUs) / 1000.0, CapWaitMsRole);
 	set(e.capVrr, int(cap.vrr), CapVrrRole);
 	set(e.capRefresh, double(cap.refreshMilli) / 1000.0, CapRefreshRole);
+	set(e.capFg, int(cap.fgMultiplier), CapFgRole);
+	set(e.capFgLayout, int(cap.fgLayout), CapFgLayoutRole);
+
+	// Frame generation state; a status word of 0 (cap off, or an older layer) leaves the text empty, and so does a
+	// game without frame generation that nothing was set for (as in the CLI).
+	const pml::FgStatus fg = pml::decodeFgStatus(pml::readFgStatus(seg));
+	QString fgText;
+	if (fg.valid && (pml::fgStatusNotable(fg) || fg.explicitN))
+	{
+		const std::string reason = pml::fgNotAppliedReason(fg);
+		fgText = reason.empty() ? QString::fromStdString(pml::describeFgStatus(fg))
+		                        : QStringLiteral("cap not applied: ") + QString::fromStdString(reason);
+		set(e.capFgNotApplied, !reason.empty(), CapFgNotAppliedRole);
+	}
+	else
+		set(e.capFgNotApplied, false, CapFgNotAppliedRole);
+	set(e.capFgStatus, fgText, CapFgStatusRole);
 
 	if (!changed.isEmpty())
 	{
@@ -416,11 +445,11 @@ bool ProcessModel::setOverlayPanels(int pid, int panels)
 	return true;
 }
 
-bool ProcessModel::setCap(int pid, int mode, double fps, int placement, bool reflex)
+bool ProcessModel::setCap(int pid, int mode, double fps, int placement, bool reflex, int fg, int fgLayout)
 {
 	Entry *e = find(pid);
 	if (!e || mode < int(pml::CapMode::Off) || mode > int(pml::CapMode::Auto) || !std::isfinite(fps) || fps < 0 ||
-	    placement < int(pml::CapPlacement::Late) || placement > int(pml::CapPlacement::Early))
+	    placement < int(pml::CapPlacement::Late) || placement > int(pml::CapPlacement::Back))
 		return false;
 	// Fixed: the rate; Auto: 0 (no bound) or a bound; both 1-10000 fps like the CLI (the layer ignores anything else).
 	if ((mode == int(pml::CapMode::Fixed) || (mode == int(pml::CapMode::Auto) && fps != 0.0)) &&
@@ -430,6 +459,8 @@ bool ProcessModel::setCap(int pid, int mode, double fps, int placement, bool ref
 	ctl.mode = uint32_t(mode);
 	ctl.fpsMilli = mode == int(pml::CapMode::Off) ? ctl.fpsMilli : uint32_t(std::lround(std::min(fps, 10000.0) * 1000.0));
 	ctl.placement = uint32_t(placement);
+	ctl.fgMultiplier = fg >= 0 && fg <= int(pml::kCapMaxFgMultiplier) ? uint32_t(fg) : 0;
+	ctl.fgLayout = fgLayout >= 0 && fgLayout <= int(pml::kCapMaxFgLayout) ? uint32_t(fgLayout) : 0;
 	ctl.flags = reflex ? (ctl.flags & ~uint32_t(pml::kCapNoReflex)) : (ctl.flags | pml::kCapNoReflex);
 	pml::writeCapControl(*e->segment, ctl);
 	updateEntry(*e, pml::monotonicNs());
