@@ -270,10 +270,10 @@ pml::OverlayControl initialOverlayControl()
 {
 	pml::OverlayControl c = {};
 	c.generation = 1;
-	c.visible = 1;
+	// Hidden until it is asked for, by the environment or by `presentmon overlay show` while the game runs. An empty value
+	// is no answer: a launcher writes one to take back what a level above it has set.
 	const char *mode = std::getenv("PRESENTMON_OVERLAY");
-	if (mode && (!std::strcmp(mode, "0") || !std::strcmp(mode, "off") || !std::strcmp(mode, "OFF")))
-		c.visible = 0;
+	c.visible = mode && *mode && std::strcmp(mode, "0") && std::strcmp(mode, "off") && std::strcmp(mode, "OFF");
 	if (const char *position = std::getenv("PRESENTMON_OVERLAY_POSITION"))
 	{
 		if (!std::strcmp(position, "top-right")) c.position = uint32_t(pml::OverlayPosition::TopRight);

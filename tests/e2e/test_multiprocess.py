@@ -28,16 +28,17 @@ class TwoProcesses(pt.LiveCase):
             return cls.state
         d = pt.workdir()
         st = {"dir": d}
-        env = pt.child_env(overlay="0")
+        env_a = pt.child_env(overlay=None)   # not set: the layer's own default
+        env_b = pt.child_env(overlay="0")
         pm_env = dict(os.environ)
         pm_env.pop("PRESENTMON_LAYER", None)
         with pt.desktop_lock():
             pt.ensure_awake()
             logs = {k: os.path.join(d, "truth_%s.csv" % k) for k in "ab"}
             a = pt.spawn([pt.VK_TRUTH, "--seconds", "7", "--present-mode", "fifo", "--size", "800x450", "--log", logs["a"]],
-                         env, subprocess.DEVNULL, subprocess.DEVNULL)
+                         env_a, subprocess.DEVNULL, subprocess.DEVNULL)
             b = pt.spawn([pt.VK_TRUTH, "--seconds", "7", "--present-mode", "mailbox", "--fps", "200", "--size", "640x360",
-                          "--log", logs["b"]], env, subprocess.DEVNULL, subprocess.DEVNULL)
+                          "--log", logs["b"]], env_b, subprocess.DEVNULL, subprocess.DEVNULL)
             st["pids"] = (a.pid, b.pid)
             errs = {}
             # Layer processes that were already running (a game on a shared desktop) would keep the unfiltered
@@ -144,7 +145,7 @@ class TwoProcesses(pt.LiveCase):
         s0, s1, s2, s3 = (overlay_states(st[k]) for k in ("status0", "status1", "status2", "status3"))
         show("overlay states", before=(s0.get(a), s0.get(b)), after_toggle_a=(s1.get(a), s1.get(b)),
              after_show_b=(s2.get(a), s2.get(b)), after_hide_a=(s3.get(a), s3.get(b)))
-        self.assertEqual((s0.get(a), s0.get(b)), ("hidden", "hidden"), "PRESENTMON_OVERLAY=0 starts hidden")
+        self.assertEqual((s0.get(a), s0.get(b)), ("hidden", "hidden"), "the overlay starts hidden, with PRESENTMON_OVERLAY unset and with 0")
         self.assertEqual(st["toggle_a"][0], 0)
         self.assertEqual(overlay_states(st["toggle_a"][1]), {a: "visible"}, "toggle --process_id prints only that process")
         self.assertEqual((s1.get(a), s1.get(b)), ("visible", "hidden"))

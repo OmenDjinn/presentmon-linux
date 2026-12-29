@@ -279,8 +279,8 @@ Zero means "missing" throughout PresentMon's code, so a real timestamp must neve
   finished records, in-process, and keeps rolling windows (fps, frame time graph, 1%/0.1% lows, CPU busy/wait,
   display latency, dropped frames, GPU busy/wait and GPU latency on a line of its own; GPU numbers show NA
   when fewer than half the frames of the last second have GPU data; the VRR readout, 3.4.1).
-- Visible by default when the layer is enabled. Env: `PRESENTMON_OVERLAY=1` (visible, default), `0` (loaded but
-  hidden, can be shown from the CLI) or `off` (not loaded, swapchain untouched). Only `off` leaves the swapchain
+- Hidden by default when the layer is enabled. Env: `PRESENTMON_OVERLAY=1` (visible from the start), `0` (loaded but
+  hidden, can be shown from the CLI; the default, an empty value included) or `off` (not loaded, swapchain untouched). Only `off` leaves the swapchain
   exactly as the app created it: `0` still adds `COLOR_ATTACHMENT` usage, because usage is fixed at creation and
   the CLI must be able to show the overlay later. If a swapchain cannot be created with the layer's additions
   (timing flags, overlay usage), it is created again exactly as the app asked, without the overlay.

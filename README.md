@@ -193,7 +193,7 @@ Environment (set on the game):
 
 | Variable | Meaning |
 |---|---|
-| `PRESENTMON_OVERLAY=1` / `0` / `off` | visible (default) / loaded but hidden / not loaded. Only `off` leaves the swapchain exactly as the game created it; `0` still adds colour-attachment usage so the overlay can be shown later |
+| `PRESENTMON_OVERLAY=1` / `0` / `off` | visible from the start / loaded but hidden (default) / not loaded. Only `off` leaves the swapchain exactly as the game created it; `0` still adds colour-attachment usage so the overlay can be shown later |
 | `PRESENTMON_OVERLAY_POSITION` | `top-left`, `top-right`, `bottom-left`, `bottom-right` |
 | `PRESENTMON_OVERLAY_SCALE` | float; default automatic (shorter edge/1440, clamped 0.75-3) |
 | `PRESENTMON_OVERLAY_DUMP=<path.png>` + `_DUMP_FRAME=<n>` | write one frame with the overlay, for testing |

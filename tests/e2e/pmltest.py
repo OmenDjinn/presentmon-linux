@@ -399,7 +399,8 @@ def child_env(layer=True, overlay="off", extra=None, mangohud=False):
     if layer:
         env["VK_ADD_IMPLICIT_LAYER_PATH"] = LAYER_DIR + (":" + env["VK_ADD_IMPLICIT_LAYER_PATH"] if env.get("VK_ADD_IMPLICIT_LAYER_PATH") else "")
         env["PRESENTMON_LAYER"] = "1"
-        env["PRESENTMON_OVERLAY"] = str(overlay)
+        if overlay is not None:    # None: the variable is not set, the layer's own default
+            env["PRESENTMON_OVERLAY"] = str(overlay)
     if mangohud:
         env["MANGOHUD"] = "1"
     if extra:

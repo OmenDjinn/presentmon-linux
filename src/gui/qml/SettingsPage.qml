@@ -135,7 +135,7 @@ FormCard.FormCardPage {
             }
         }
         FormCard.FormSectionText {
-            text: "The layer only loads in games started with PRESENTMON_LAYER=1. Display times need Wayland: Proton games also need PROTON_ENABLE_WAYLAND=1. PRESENTMON_OVERLAY=0 starts with the overlay hidden; PRESENTMON_OVERLAY=off does not load it."
+            text: "The layer only loads in games started with PRESENTMON_LAYER=1. Display times need Wayland: Proton games also need PROTON_ENABLE_WAYLAND=1. The overlay starts hidden; PRESENTMON_OVERLAY=1 starts with it shown, PRESENTMON_OVERLAY=off does not load it."
         }
     }
 
