@@ -45,7 +45,7 @@
 namespace pml::layer {
 namespace {
 
-constexpr const char *kLayerVersion = "0.1.0";
+constexpr const char *kLayerVersion = "0.2.0";
 // How long vkDestroySwapchainKHR waits for the last feedback reports. The broker's lock is free
 // meanwhile (other threads are not held up). 8 ms was tried and loses the display times of the last
 // frames of a FIFO swapchain (their reports come two or three refreshes after the present), which
