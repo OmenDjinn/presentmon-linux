@@ -27,6 +27,7 @@ time per frame (native: the process's user + system time over its frames).
 import bisect
 import math
 import os
+import re
 import threading
 import time
 import unittest
@@ -289,6 +290,30 @@ class Cap(pt.LiveCase):
         self.assertIsNotNone(sleep)
         self.assertGreater(sleep, 5.0, "the app's latency sleep holds the frame")
 
+
+    def antilag_run(self, app, env):
+        run = self.run_native(["--anti-lag"] + app + NATIVE_APP, env)
+        m = native_metrics(run, TARGET)
+        sleep = re.search(r"anti-lag: updates=\d+ avg_sleep=([\d.]+)ms", run.stdout)
+        self.assertIsNotNone(sleep, run.describe())
+        show("cap %.0f, Anti-Lag app %s" % (TARGET, " ".join(app) or "without its own cap"), fps=m["fps"],
+             err_pct=m["err_pct"], sd_ms=m["sd_ms"], in_present_ms=m["in_present_ms"],
+             app_sleep_ms=float(sleep.group(1)), latency_ms=m["lat_ms"])
+        return run, m, float(sleep.group(1))
+
+    def test_antilag_max_fps(self):
+        """vk_truth --anti-lag (VK_AMD_anti_lag on, no maxFPS of its own) with a 100 fps layer cap: the driver sleeps in
+        the app's INPUT stage update, before its frame, and the present call does not wait."""
+        run, m, sleep = self.antilag_run([], layer_cap(TARGET))
+        self.assertIn("Anti-Lag", run.stderr, run.describe())
+        self.assertLess(abs(m["err_pct"]), 1.0)
+        self.assertLess(m["in_present_ms"], 2.0, "no wait inside vkQueuePresentKHR")
+        self.assertGreater(sleep, 5.0, "the app's Anti-Lag update holds the frame")
+
+    def test_antilag_keeps_the_apps_lower_cap(self):
+        """The app's own maxFPS (50) is lower than the layer's cap (100): it stays."""
+        run, m, _ = self.antilag_run(["--anti-lag-fps", "50"], layer_cap(TARGET))
+        self.assertAlmostEqual(m["fps"], 50.0, delta=0.5)
 
     def test_early_placement_waits_at_the_present(self):
         """A Reflex app with placement early: the cap waits at the present (evenly spaced presents), not in the

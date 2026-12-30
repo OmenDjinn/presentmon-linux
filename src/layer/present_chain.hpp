@@ -43,10 +43,13 @@ public:
 	// `timings` (one entry per swapchain) replaces/adds VkPresentTimingsInfoEXT when non-null.
 	// `ids` (one per swapchain) replaces/adds VkPresentId2KHR when non-null.
 	// `results` replaces pResults when non-null (must have swapchainCount entries).
+	// `dropPresentId1` removes the application's VkPresentIdKHR (its ids then go down in `ids` as
+	// VkPresentId2KHR: Mesa reports only present_id2 ids in its timing reports; needs `ids`).
 	// Every other node of the application's chain (present fences included) goes down unchanged.
 	// Returns false if the chain cannot be rebuilt; `out` is then undefined.
 	bool rebuild(const VkPresentInfoKHR &src, const VkPresentTimingInfoEXT *timings, const uint64_t *ids,
-	             VkResult *results, VkPresentInfoKHR *out, VkStructureType *unknownType = nullptr);
+	             VkResult *results, VkPresentInfoKHR *out, VkStructureType *unknownType = nullptr,
+	             bool dropPresentId1 = false);
 
 private:
 	template <class T>

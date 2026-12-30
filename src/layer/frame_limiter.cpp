@@ -301,4 +301,12 @@ uint32_t capIntervalUs(double fps)
 	return us >= 4.0e9 ? 0xffffffffu : uint32_t(us);
 }
 
+uint32_t antiLagFps(double fps)
+{
+	if (!(fps >= 1.0) || !std::isfinite(fps) || fps > 1.0e6)
+		return 0;
+	const double whole = std::round(fps);
+	return std::fabs(fps - whole) <= 0.001 ? uint32_t(whole) : 0;
+}
+
 } // namespace pml::layer

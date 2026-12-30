@@ -593,21 +593,28 @@ void GpuTimer::fill(pml::FrameRecord &record)
 	std::lock_guard<std::mutex> lock(m.mutex);
 	const uint64_t nowNs = pml::monotonicNs();
 	m.poll(nowNs);
+	// The driver's ready time was a later present's (kFrameReadyReplaced): the end of the frame's own GPU work
+	// stands in for it.
+	const bool replaced = record.readyNs == 0 && (record.flags & pml::kFrameReadyReplaced);
+	const bool hasReady = record.readyNs != 0 || replaced;
 	if (record.swapchainSerial != m.ownerSerial)
 	{
-		if (record.readyNs == 0 || (m.ownerSerial != 0 && nowNs < m.ownerLastNs + kOwnerStaleNs))
+		if (!hasReady || (m.ownerSerial != 0 && nowNs < m.ownerLastNs + kOwnerStaleNs))
 			return;  // another swapchain of this device gets the GPU numbers
 		m.ownerSerial = record.swapchainSerial;
 	}
-	if (record.readyNs != 0)
+	if (hasReady)
 		m.ownerLastNs = nowNs;
-	if (record.readyNs == 0)
+	if (!hasReady)
 	{
 		m.attributor.discardBefore(record.presentEndNs);
 		m.stats.framesWithoutGpu++;
 		return;
 	}
-	const GpuFrameWork w = m.attributor.take(record.readyNs, record.presentStartNs);
+	const GpuFrameWork w = replaced ? m.attributor.takeSubmitted(record.presentStartNs)
+	                                : m.attributor.take(record.readyNs, record.presentStartNs);
+	if (replaced && w.valid)
+		record.readyNs = std::max(w.endNs, record.presentStartNs);   // the present's own queue operation came last
 	if (!w.valid || w.startNs == 0 || w.startNs > record.readyNs)
 	{
 		m.stats.framesWithoutGpu++;

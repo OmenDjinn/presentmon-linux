@@ -83,6 +83,7 @@ struct SwapchainState
 	VkPresentModeKHR presentMode = VK_PRESENT_MODE_FIFO_KHR;
 	bool appTimingBit = false;
 	bool layerTimingBit = false;
+	bool convertId1 = false;  // the app's VkPresentIdKHR ids go down as VkPresentId2KHR (DeviceState::reportsId1)
 	bool managed = false;  // a broker handles this swapchain's timing
 	SwapchainContext overlayCtx;
 	std::atomic<bool> overlayActive{false};
@@ -192,6 +193,21 @@ struct DeviceState
 	bool appEnabledTiming = false;
 	bool appEnabledId2 = false;
 	bool appEnabledId1 = false;
+	// The driver puts the ids of VkPresentIdKHR (v1) into its present-timing reports too. NVIDIA's does
+	// (measured on 615); Mesa's common WSI (RADV, ANV, NVK, ...) reports only VkPresentId2KHR ids and 0 for
+	// a v1 id, so there the layer sends a v1 app's ids as VkPresentId2KHR (SwapchainState::convertId1).
+	bool reportsId1 = false;
+	uint32_t driverId = 0;            // VkDriverId (0: unknown)
+	uint32_t vendorId = 0;
+	// VK_AMD_anti_lag (AMD's counterpart of Reflex; RADV, used by vkd3d-proton 3.0+): device-wide. While the app calls
+	// vkAntiLagUpdateAMD with anti-lag on, the frame cap goes into the maxFPS of its calls (the driver then sleeps in
+	// the game thread at the start of each frame) and nothing waits at the present.
+	struct AntiLag
+	{
+		std::atomic<uint64_t> lastUpdateNs{0};  // the app's last frame-start call with anti-lag on
+		std::atomic<uint32_t> appMaxFps{0};     // ... and its own maxFPS (0 = none)
+		std::atomic<uint32_t> capFps{0};        // maxFPS the layer merges into the app's calls (0 = none)
+	} antiLag;
 	std::mutex mutex;
 	std::unordered_map<VkQueue, uint32_t> queueFamilies;
 	std::unordered_map<uint64_t, std::shared_ptr<SwapchainState>> swapchains;
@@ -424,6 +440,45 @@ bool hasName(const std::vector<VkExtensionProperties> &props, const char *name)
 		if (!std::strcmp(p.extensionName, name))
 			return true;
 	return false;
+}
+
+// Driver and vendor of a physical device. The driver id needs VkPhysicalDeviceDriverProperties (core in Vulkan 1.2):
+// asked only when the instance has vkGetPhysicalDeviceProperties2 (1.1+) and the device is 1.2+; else 0.
+void identifyDriver(InstanceState &instance, VkPhysicalDevice physicalDevice, uint32_t *driverId, uint32_t *vendorId)
+{
+	*driverId = 0;
+	*vendorId = 0;
+	if (!instance.dt.GetPhysicalDeviceProperties)
+		return;
+	VkPhysicalDeviceProperties props = {};
+	instance.dt.GetPhysicalDeviceProperties(physicalDevice, &props);
+	*vendorId = props.vendorID;
+	if (instance.apiVersion >= VK_API_VERSION_1_1 && props.apiVersion >= VK_API_VERSION_1_2 &&
+	    instance.dt.GetPhysicalDeviceProperties2)
+	{
+		VkPhysicalDeviceDriverProperties driver = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES};
+		VkPhysicalDeviceProperties2 props2 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &driver};
+		instance.dt.GetPhysicalDeviceProperties2(physicalDevice, &props2);
+		*driverId = uint32_t(driver.driverID);
+	}
+}
+
+// Whether the driver reports VkPresentIdKHR (v1) ids in its present-timing reports (DeviceState::reportsId1).
+// Known: NVIDIA's proprietary driver does, Mesa's WSI does not. An unknown driver id falls back to the vendor (NVK,
+// Mesa's NVIDIA driver, has the NVIDIA vendor id too, but always reports its driver id). PRESENTMON_PRESENT_ID1=keep
+// sends v1 ids as they are on every driver, =convert always sends them as VkPresentId2KHR.
+bool driverReportsId1(uint32_t driverId, uint32_t vendorId)
+{
+	if (const char *v = std::getenv("PRESENTMON_PRESENT_ID1"))
+	{
+		if (!std::strcmp(v, "keep"))
+			return true;
+		if (!std::strcmp(v, "convert"))
+			return false;
+	}
+	if (driverId)
+		return driverId == uint32_t(VK_DRIVER_ID_NVIDIA_PROPRIETARY);
+	return vendorId == 0x10DE;
 }
 
 bool overlayLoaded()
@@ -715,6 +770,8 @@ VKAPI_ATTR VkResult VKAPI_CALL hookCreateDevice(VkPhysicalDevice physicalDevice,
 	state->appEnabledTiming = appHasTimingExt && appTimingFeature;
 	state->appEnabledId2 = appHasId2Ext && appId2Feature;
 	state->appEnabledId1 = appHasId1Ext && appId1Feature;
+	identifyDriver(*instance, physicalDevice, &state->driverId, &state->vendorId);
+	state->reportsId1 = driverReportsId1(state->driverId, state->vendorId);
 	loadDeviceDispatch(&state->dt, *pDevice, nextGdpa);
 
 	DeviceContext &ctx = state->ctx;
@@ -897,15 +954,24 @@ VKAPI_ATTR VkResult VKAPI_CALL hookCreateSwapchain(VkDevice device, const VkSwap
 
 	// Which bits to add. The app's own bits stay as they are.
 	IdMode idMode = IdMode::None;
-	bool layerAddsTiming = false, layerAddsId2 = false;
+	bool layerAddsTiming = false, layerAddsId2 = false, convertId1 = false;
 	if (timingSupported)
 	{
 		layerAddsTiming = !appTimingBit;
 		if (appId2Bit)
 			idMode = IdMode::App;
-		else if (dev->appEnabledId1)
+		else if (dev->appEnabledId1 && dev->reportsId1)
 			idMode = IdMode::App;  // a VkPresentIdKHR (v1) app: the driver reports v1 ids in timing reports too,
 			                       // so its ids are used as they are and no PRESENT_ID_2 bit is added
+		else if (dev->appEnabledId1 && id2Supported)
+		{
+			// A v1 app on a driver that reports only present_id2 ids (Mesa): the swapchain gets PRESENT_ID_2 and
+			// the app's ids go down as VkPresentId2KHR (same values; Mesa's vkWaitForPresentKHR and
+			// vkWaitForPresent2KHR wait on the same id), so its reports carry them.
+			idMode = IdMode::App;
+			layerAddsId2 = true;
+			convertId1 = true;
+		}
 		else if (id2Supported)
 		{
 			idMode = IdMode::Layer;
@@ -930,7 +996,7 @@ VKAPI_ATTR VkResult VKAPI_CALL hookCreateSwapchain(VkDevice device, const VkSwap
 		PML_LOG(LogLevel::Warn, "swapchain creation with the layer's additions failed (%d); retrying without", int(result));
 		info = *pCreateInfo;
 		info.oldSwapchain = VK_NULL_HANDLE;
-		layerAddsTiming = layerAddsId2 = false;
+		layerAddsTiming = layerAddsId2 = convertId1 = false;
 		timingSupported = false;
 		idMode = IdMode::None;
 		overlayWanted = false;
@@ -946,6 +1012,7 @@ VKAPI_ATTR VkResult VKAPI_CALL hookCreateSwapchain(VkDevice device, const VkSwap
 	sw->presentMode = pCreateInfo->presentMode;
 	sw->appTimingBit = appTimingBit;
 	sw->layerTimingBit = layerAddsTiming;
+	sw->convertId1 = convertId1;
 	sw->serial = globals().swapchainSerial.fetch_add(1) + 1;
 
 	SwapchainInfo &si = sw->info;
@@ -1112,7 +1179,8 @@ VKAPI_ATTR VkResult VKAPI_CALL hookCreateSwapchain(VkDevice device, const VkSwap
 	}
 	PML_LOG(LogLevel::Info, "swapchain %llu: %ux%u mode %u surface %u timing %s ids %s%s usage 0x%x (app 0x%x)",
 	        (unsigned long long)sw->serial, si.width, si.height, si.presentMode, si.surfaceKind,
-	        sw->managed ? "on" : "off", idMode == IdMode::Layer ? "layer" : idMode == IdMode::App ? "app" : "none",
+	        sw->managed ? "on" : "off",
+	        idMode == IdMode::Layer ? "layer" : convertId1 ? "app (v1 sent as present_id2)" : idMode == IdMode::App ? "app" : "none",
 	        sw->overlayActive ? " overlay" : "", unsigned(info.imageUsage), unsigned(pCreateInfo->imageUsage));
 	return VK_SUCCESS;
 }
@@ -1372,6 +1440,8 @@ struct CapPlan
 	uint64_t predictTargetNs = 0;        // (after the driver's present, or on the held frame thread)
 	bool reflex = false;                 // the cap goes through the app's NV_low_latency2 interval
 	uint32_t appIntervalUs = 0;          // ... and the app's own minimumIntervalUs (the driver runs the longer one)
+	bool antiLag = false;                // the cap goes through the app's VK_AMD_anti_lag maxFPS
+	uint32_t antiLagFps = 0;             // ... the maxFPS the driver gets (the app's own when lower)
 	bool hold = false;                   // the cap holds the app's frame-pacing thread (SwapchainState::hold)
 	uint32_t holdKind = 0;               // SwapchainState::FrameHold::Kind
 	uint32_t driverIntervalUs = 0;       // Reflex: the minimumIntervalUs the driver holds (app's and the layer's)
@@ -1544,8 +1614,27 @@ CapPlan planCap(DeviceState &dev, const VkPresentInfoKHR *info, uint64_t nowNs)
 	plan.paceN = paceN;
 	sw.fgPaceUs = plan.reflex ? plan.driverIntervalUs : 0;
 
-	// No interval, no wait: Reflex carries the cap, or frame generation leaves the present no place to wait at.
-	const uint64_t interval = (!plan.reflex && d.fps > 0.0 && fp.presentWaitOk) ? baseNs : 0;
+	// AMD Anti-Lag, for async and back like Reflex: the cap goes into the maxFPS of the app's next vkAntiLagUpdateAMD
+	// (hookAntiLagUpdate), which it calls every game frame, so there is no driver state to set or restore. maxFPS counts
+	// game frames (cap / usedN) and is a whole number: any other rate (59.94) stays at the present.
+	{
+		auto &al = dev.antiLag;
+		const uint64_t lastUpdate = al.lastUpdateNs.load(std::memory_order_relaxed);
+		const bool antiLagSeen = lastUpdate != 0 && int64_t(nowNs - lastUpdate) < kReflexRecentNs;
+		const bool usable = antiLagSeen && !plan.reflex && d.fps > 0.0 && d.allowReflex && !early && !predictive &&
+		                    dev.dt.AntiLagUpdateAMD;
+		const uint32_t wholeFps = antiLagFps(d.fps / double(std::max(fp.usedN, 1u)));
+		plan.antiLag = usable && wholeFps != 0;
+		al.capFps.store(plan.antiLag ? wholeFps : 0, std::memory_order_relaxed);
+		if (plan.antiLag)
+			plan.antiLagFps = mergedAntiLagFps(al.appMaxFps.load(std::memory_order_relaxed), wholeFps);
+		else if (usable)
+			PML_LOG_ONCE(LogLevel::Info, "frame cap: %.3f fps is not a whole rate, which AMD Anti-Lag's maxFPS needs; "
+			                             "capping at the present instead", d.fps / double(std::max(fp.usedN, 1u)));
+	}
+
+	// No interval, no wait: Reflex or Anti-Lag carries the cap, or frame generation leaves the present no place to wait at.
+	const uint64_t interval = (!plan.reflex && !plan.antiLag && d.fps > 0.0 && fp.presentWaitOk) ? baseNs : 0;
 	if (d.fps > 0.0)
 	{
 		plan.fg = fp.status;
@@ -1554,7 +1643,7 @@ CapPlan planCap(DeviceState &dev, const VkPresentInfoKHR *info, uint64_t nowNs)
 		plan.fg.reflex = plan.reflex;
 		plan.fg.presentPaced = plan.reflex && presentPaced;
 		plan.fg.clamped = clamped && !plan.fg.presentPaced;   // (1 / cap is never above a second)
-		if (!plan.reflex && !fp.presentWaitOk)
+		if (!plan.reflex && !plan.antiLag && !fp.presentWaitOk)
 		{
 			// Only the game's Reflex sleep could have carried the cap and it does not: no cap rather than one that
 			// holds generated frames.
@@ -1823,6 +1912,8 @@ pml::CapMethod capMethod(const CapPlan &cap)
 		return pml::CapMethod::None;
 	if (cap.reflex)
 		return pml::CapMethod::Reflex;
+	if (cap.antiLag)
+		return pml::CapMethod::AntiLag;
 	if (cap.predictive && cap.limiter)
 		return cap.hold ? pml::CapMethod::PredictiveFrameThread : pml::CapMethod::Predictive;
 	if (cap.hold)
@@ -1875,6 +1966,11 @@ void finishCap(CapPlan &cap, uint64_t nowNs)
 	const bool appSlower = cap.reflex && cap.driverIntervalUs > fgIntervalUs(shown.fps, cap.paceN);
 	if (appSlower)
 		shown.fps = 1.0e6 / double(cap.driverIntervalUs) * double(cap.paceN);
+	// The same with Anti-Lag: the driver runs at the app's own maxFPS when that is lower.
+	const double antiLagShown = double(cap.antiLagFps) * double(std::max(cap.usedN, 1u));
+	const bool appSlowerAntiLag = cap.antiLag && cap.antiLagFps && antiLagShown < shown.fps - 0.001;
+	if (appSlowerAntiLag)
+		shown.fps = antiLagShown;
 	if (cap.notApplied)
 		shown.fps = 0.0;   // nothing in force; the frame generation status says why
 	// One status line per change (method, cap, or what frame generation does to it), the first time it applies; the
@@ -1912,7 +2008,7 @@ void finishCap(CapPlan &cap, uint64_t nowNs)
 		              "thread, %s)", holdCall);
 		const char *const predictiveName = "predictive edge sync (front edge wait at the present, frame start delayed after it)";
 		const char *const kNames[] = {"none", "present wait (late)", "present wait (early)", "Reflex interval", holdName,
-		                              predictiveName, predictiveHoldName};
+		                              predictiveName, predictiveHoldName, "AMD Anti-Lag maxFPS"};
 		if (cap.notApplied)
 			PML_LOG(LogLevel::Warn, "frame cap: not applied on swapchain %llu: %s", (unsigned long long)sw.serial,
 			        sw.capLoggedFgNote.c_str());
@@ -1921,9 +2017,11 @@ void finishCap(CapPlan &cap, uint64_t nowNs)
 		else
 			PML_LOG(LogLevel::Info, "frame cap: %.3f fps on swapchain %llu via %s%s%s%s%s%s", shown.fps,
 			        (unsigned long long)sw.serial, kNames[uint32_t(method)],
-			        cap.clockSync && !cap.reflex ? ", back edge sync (on a clock)" : "",
+			        cap.clockSync && !cap.reflex && !cap.antiLag ? ", back edge sync (on a clock)" : "",
 			        cap.decision.mode == uint32_t(pml::CapMode::Auto) ? " (auto, VRR)" : "",
-			        appSlower ? " (the driver's Reflex interval is longer than the cap's)" : "",
+			        appSlower          ? " (the driver's Reflex interval is longer than the cap's)"
+			        : appSlowerAntiLag ? " (the game's own Anti-Lag maxFPS is lower than the cap)"
+			                           : "",
 			        sw.capLoggedFgNote.empty() ? "" : "; frame generation: ", sw.capLoggedFgNote.c_str());
 	}
 	if (stats.sleepFailures && !sw.capSleepFailLogged)
@@ -1986,6 +2084,14 @@ bool presentImpl(DeviceState &dev, VkQueue queue, const VkPresentInfoKHR *pPrese
 				canInjectId = false;
 		}
 	}
+	// A v1 app on a driver that reports only present_id2 ids (SwapchainState::convertId1): its VkPresentIdKHR goes
+	// down as a VkPresentId2KHR with the same ids, which every swapchain of the present must allow (canInjectId
+	// without a node of the app's).
+	bool convertId1 = false;
+	if (id1Node && !id2Node && id1Node->pPresentIds && id1Node->swapchainCount == count && canInjectId && allManaged)
+		for (uint32_t i = 0; i < count; i++)
+			if (s.states[i] && s.states[i]->convertId1)
+				convertId1 = true;
 
 	// Register every present with its broker. This comes before the overlay: the overlay's queue
 	// submission consumes the application's wait semaphores, which must only happen for a present
@@ -2006,7 +2112,9 @@ bool presentImpl(DeviceState &dev, VkQueue queue, const VkPresentInfoKHR *pPrese
 			appId = id2Node->pPresentIds[i];
 		else if (id1Node && id1Node->pPresentIds && id1Node->swapchainCount == count)
 			appId = id1Node->pPresentIds[i];
-		s.ids[i] = id2Node && id2Node->pPresentIds && id2Node->swapchainCount == count ? id2Node->pPresentIds[i] : 0;
+		s.ids[i] = id2Node && id2Node->pPresentIds && id2Node->swapchainCount == count ? id2Node->pPresentIds[i]
+		           : convertId1                                                        ? id1Node->pPresentIds[i]
+		                                                                               : 0;
 
 		if (!sw || !sw->broker)
 			continue;
@@ -2026,7 +2134,7 @@ bool presentImpl(DeviceState &dev, VkQueue queue, const VkPresentInfoKHR *pPrese
 			pp.capWaitNs = cap.earlyWaitNs + sw->hold.pendingWaitNs.exchange(0, std::memory_order_relaxed);
 			if (pp.capWaitNs)
 				pp.extraFlags |= kFrameCapWait;
-			if (cap.reflex)
+			if (cap.reflex || cap.antiLag)
 				pp.extraFlags |= kFrameCapReflex;
 		}
 		pp.observeOnly = !allManaged;  // a swapchain without the timing bit forbids any timing node
@@ -2141,12 +2249,13 @@ bool presentImpl(DeviceState &dev, VkQueue queue, const VkPresentInfoKHR *pPrese
 	// Build what goes down.
 	VkPresentInfoKHR out = *pPresentInfo;
 	PresentChain chain;
-	bool useChain = anyReplace || anyInject;
+	bool useChain = anyReplace || anyInject || convertId1;
 	if (useChain)
 	{
 		VkStructureType unknownType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
-		if (!chain.rebuild(*pPresentInfo, anyReplace ? s.timings.data() : nullptr, anyInject ? s.ids.data() : nullptr,
-		                   pPresentInfo->pResults ? nullptr : s.results.data(), &out, &unknownType))
+		if (!chain.rebuild(*pPresentInfo, anyReplace ? s.timings.data() : nullptr,
+		                   anyInject || convertId1 ? s.ids.data() : nullptr,
+		                   pPresentInfo->pResults ? nullptr : s.results.data(), &out, &unknownType, convertId1))
 		{
 			PML_LOG_ONCE(LogLevel::Warn, "present chain has a structure the layer cannot copy (sType %d); presenting untouched",
 			             int(unknownType));
@@ -2229,6 +2338,7 @@ bool presentImpl(DeviceState &dev, VkQueue queue, const VkPresentInfoKHR *pPrese
 		endNs = pml::monotonicNs();
 
 	// Per swapchain results, emulated errors, records.
+	Process &p = process();
 	VkResult returned = result;
 	for (uint32_t i = 0; i < count; i++)
 	{
@@ -2249,10 +2359,11 @@ bool presentImpl(DeviceState &dev, VkQueue queue, const VkPresentInfoKHR *pPrese
 					returned = s.plans[i].forcedResult;
 			}
 		}
-		else if (sw && sw->overlayActive && overlayLoaded())
+		else if (sw)
 		{
-			// No present timing on this swapchain: the overlay still gets a CPU-side record (present
-			// start/end), so it shows frame rate and frame times instead of a permanent NA.
+			// No present timing on this swapchain (a driver without VK_EXT_present_timing, such as Mesa before 26.x,
+			// or a surface without it): the overlay and the CSV still get a CPU-side record (present start/end), so
+			// they show frame rate and frame times; the display columns stay NA.
 			FrameRecord rec = {};
 			rec.swapchainSerial = sw->serial;
 			rec.swapchainHandle = uint64_t(sw->handle);
@@ -2271,7 +2382,7 @@ bool presentImpl(DeviceState &dev, VkQueue queue, const VkPresentInfoKHR *pPrese
 				rec.capWaitNs = cap.earlyWaitNs + cap.lateWaitNs + sw->hold.pendingWaitNs.exchange(0, std::memory_order_relaxed);
 				if (rec.capWaitNs)
 					rec.flags |= kFrameCapWait;
-				if (cap.reflex)
+				if (cap.reflex || cap.antiLag)
 					rec.flags |= kFrameCapReflex;
 			}
 			if (s.drawn[i])
@@ -2282,11 +2393,13 @@ bool presentImpl(DeviceState &dev, VkQueue queue, const VkPresentInfoKHR *pPrese
 				rec.flags |= kFrameSuboptimal;
 			if (dev.gpu)
 				dev.gpu->fill(rec);  // no ready time: drops the frame's GPU intervals, no GPU numbers
-			overlay::onRecord(rec, sw->info);
+			if (p.ring && sw->ownerPid == p.ownerPid)
+				p.ring->publish(rec);
+			if (sw->overlayActive && overlayLoaded())
+				overlay::onRecord(rec, sw->info);
 		}
 	}
 
-	Process &p = process();
 	if (p.segment)
 		pml::touchHeartbeat(*p.segment, endNs);
 	outcome.returned = returned;
@@ -2594,6 +2707,42 @@ VKAPI_ATTR void VKAPI_CALL hookSetLatencyMarker(VkDevice device, VkSwapchainKHR 
 		}
 }
 
+// ---------------------------------------------------------------------------------------
+// VK_AMD_anti_lag: the frame cap's rate goes into the maxFPS of the app's calls (DeviceState::AntiLag)
+// ---------------------------------------------------------------------------------------
+
+VKAPI_ATTR void VKAPI_CALL hookAntiLagUpdate(VkDevice device, const VkAntiLagDataAMD *pData)
+{
+	auto dev = deviceFor(dispatchKey(device));
+	if (!dev || !dev->dt.AntiLagUpdateAMD)
+		return;
+	if (!pData || pData->mode == VK_ANTI_LAG_MODE_OFF_AMD)
+	{
+		dev->dt.AntiLagUpdateAMD(device, pData);
+		return;
+	}
+	auto &al = dev->antiLag;
+	// The driver sleeps at the start of a frame: a call without presentation info, or the INPUT stage one (RADV
+	// returns at once for the PRESENT stage). Those count as the app running anti-lag.
+	const bool frameStart = !pData->pPresentationInfo || pData->pPresentationInfo->stage == VK_ANTI_LAG_STAGE_INPUT_AMD;
+	if (frameStart)
+	{
+		al.appMaxFps.store(pData->maxFPS, std::memory_order_relaxed);
+		al.lastUpdateNs.store(pml::monotonicNs(), std::memory_order_relaxed);
+	}
+	const uint32_t capFps = al.capFps.load(std::memory_order_relaxed);
+	if (!capFps)
+	{
+		dev->dt.AntiLagUpdateAMD(device, pData);
+		return;
+	}
+	// A cap is in force: the app's data with maxFPS lowered to the cap's (the app's own lower cap stays). The app's
+	// structures are never written.
+	VkAntiLagDataAMD data = *pData;
+	data.maxFPS = mergedAntiLagFps(pData->maxFPS, capFps);
+	dev->dt.AntiLagUpdateAMD(device, &data);
+}
+
 // The app's present waits: the frame cap's hold placement (holdPresentWait). A failed or timed-out wait passes.
 VKAPI_ATTR VkResult VKAPI_CALL hookWaitForPresent(VkDevice device, VkSwapchainKHR swapchain, uint64_t presentId,
                                                   uint64_t timeout)
@@ -2665,6 +2814,7 @@ const Hook kDeviceHooks[] = {
 	HOOK("vkSetLatencySleepModeNV", hookSetLatencySleepMode),
 	HOOK("vkLatencySleepNV", hookLatencySleep),
 	HOOK("vkSetLatencyMarkerNV", hookSetLatencyMarker),
+	HOOK("vkAntiLagUpdateAMD", hookAntiLagUpdate),
 	HOOK("vkWaitForPresentKHR", hookWaitForPresent),
 	HOOK("vkWaitForPresent2KHR", hookWaitForPresent2),
 	HOOK("vkGetPastPresentationTimingEXT", hookGetPastPresentationTiming),

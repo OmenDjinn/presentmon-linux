@@ -17,6 +17,9 @@ Tested under Proton with D3D11 and D3D12 test programs (GE-Proton 11 with DXVK 3
 proton-wineland's vkd3d-proton), and live in Lies of P (vkd3d-proton). Also: a frame rate cap that waits where the
 game is paced (`presentmon cap`), and a VRR readout like a monitor's refresh-rate counter.
 
+GPUs: developed on NVIDIA; also measured on one AMD card (RX 9070 XT, RADV, Mesa 26.3.3). Other Mesa drivers share the
+code this relies on but are untested. See "AMD / Mesa" below and the end of `docs/FINDINGS.md`.
+
 Credits: built on [Intel PresentMon](https://github.com/GameTechDev/PresentMon) (its metrics code runs unmodified),
 [PyroFling](https://github.com/Themaister/pyrofling) by Hans-Kristian Arntzen (the present-timing
 measurement approach the layer's timing is based on), and [Dear ImGui](https://github.com/ocornut/imgui) by Omar Cornut (overlay). MIT licensed:
@@ -127,6 +130,16 @@ Verified: GE-Proton 11 run directly finds the installed manifest (capture and ov
 Steam runs inside the Steam Linux Runtime container (pressure-vessel, e.g. `proton-cachyos-*-slr`), which has to
 pick the layer up from the host.
 
+### AMD / Mesa
+
+- Display columns need `VK_EXT_present_timing`: RADV on Wayland has it from Mesa 26.x. With an older Mesa every
+  present is still recorded (frame times, CPU columns, the frame cap, the overlay's frame rate), but the display and
+  GPU columns are NA.
+- Games that use AMD Anti-Lag (vkd3d-proton 3.0+ with Anti-Lag on in the game) get the frame cap through Anti-Lag's
+  `maxFPS`, the counterpart of the Reflex path on NVIDIA (whole frame rates only; `--no-reflex` turns both off).
+- `PRESENTMON_LOG=info` prints, per swapchain, whether timing is on and how present IDs are handled, and which
+  method the frame cap uses: useful in a report from an AMD system.
+
 ## GUI
 
 `presentmon-gui` (in the KDE menu as PresentMon after `cmake --install`) works on the same data as the CLI and the
@@ -198,6 +211,7 @@ Environment (set on the game):
 | `PRESENTMON_OVERLAY_SCALE` | float; default automatic (shorter edge/1440, clamped 0.75-3) |
 | `PRESENTMON_OVERLAY_DUMP=<path.png>` + `_DUMP_FRAME=<n>` | write one frame with the overlay, for testing |
 | `PRESENTMON_LOG=error\|warn\|info\|debug` | layer log to stderr, prefix `[presentmon] ` |
+| `PRESENTMON_PRESENT_ID1=keep\|convert` | how a game's v1 present IDs (`VkPresentIdKHR`) reach the driver: as they are (NVIDIA's default) or as `VkPresentId2KHR` (default on Mesa, whose timing reports carry only those) |
 
 Runtime control from another terminal: `presentmon overlay toggle` (or show/hide/status, `--position`, `--scale`).
 
@@ -225,7 +239,7 @@ A frame rate limiter inside the layer (design and measurements: `docs/ARCHITECTU
 |---|---|
 | `PRESENTMON_FPS_CAP=<fps>` / `auto` / `off` | cap at that rate (1-10000, e.g. `141` or `59.94`); `auto`: just under the VRR maximum of the output with VRR on (223 at 239.99 Hz), nothing while VRR is off |
 | `PRESENTMON_CAP_PLACEMENT=async` / `back` / `front` / `predictive` | RivaTuner's sync modes. `async` (default, as in RTSS; also `late`): lowest latency (through the game's Reflex when it has it), but uneven CPU work per frame shows in the frame times; after a hitch the cadence carries on from the late frame. `back` (back edge sync): the same on a fixed clock, so after a hitch the next frame waits for the clock's next tick (frames keep one phase, up to a frame more after each hitch). `front` (front edge sync; also `early`): waits before the present, flat frame times (1% / 0.1% lows at the average), about a frame more latency. `predictive`: front edge sync whose frames start just in time, as flat with latency close to `async` when the game's work per frame is steady. `front` and `predictive` never go through Reflex (but for a Reflex game's first 16 frames), and need one present per game frame: where a frame generator above the layer presents several, `async` is used and `presentmon cap status` says so |
-| `PRESENTMON_CAP_REFLEX=0` | never use the game's Reflex (NV_low_latency2) interval |
+| `PRESENTMON_CAP_REFLEX=0` | never use the game's Reflex (NV_low_latency2) interval or AMD Anti-Lag maxFPS |
 | `PRESENTMON_CAP_COMPOSITOR_GAP_US=<us>` | experimental, 0-3000 (0 = off): after each capped present, hold the game's next GPU work this long so the compositor gets the GPU first (steadier screen times under VRR). Off where a frame generator presents several frames per game frame |
 | `PRESENTMON_CAP_FG=auto` / `off` / `1`..`6` | frame generation multiplier (presented frames per game frame). `auto` (default): counted from the game's Reflex calls; `off` or `1`: cap as if there were none |
 | `PRESENTMON_CAP_FG_LAYOUT=auto` / `above` / `below-sync` / `below-async` | where this layer sits relative to the frame generator, when it cannot tell (see below) |
@@ -239,7 +253,8 @@ Live, from another terminal (or the GUI's Live page, "Frame cap"):
     presentmon cap off
     presentmon cap status
 
-Where the layer waits, by what the game offers: through the game's Reflex interval (Reflex games); on DXVK's or
+Where the layer waits, by what the game offers: through the game's Reflex interval (Reflex games) or AMD Anti-Lag
+maxFPS (Anti-Lag games on RADV, whole rates only); on DXVK's or
 vkd3d-proton's frame-pacing thread, as their own limiters do (DXVK with V-Sync off, vkd3d-proton with V-Sync on);
 else after the present, like MangoHud. Measured at 100 fps: as fast as the game's own cap in native Vulkan games, in
 DXVK games with V-Sync off (about 10 ms against MangoHud's 18-21) and vkd3d-proton games with V-Sync on (8-9

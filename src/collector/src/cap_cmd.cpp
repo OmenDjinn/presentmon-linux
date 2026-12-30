@@ -43,11 +43,11 @@ void usage(FILE *out)
 	           "               predictive: front edge sync, and each frame starts only as early as the slowest\n"
 	           "                 frame of the last second needs: as even as front, latency close to async when the\n"
 	           "                 game's work per frame is steady\n"
-	           "               front and predictive never go through Reflex (its interval paces only frame starts),\n"
+	           "               front and predictive never go through Reflex or Anti-Lag (they pace only frame starts),\n"
 	           "               but for a Reflex game's first 16 frames. They need one present per game frame:\n"
 	           "               where a frame generator presents several, async is used and the status says so\n"
-	           "  --no-reflex  never use the game's Reflex (NV_low_latency2) interval with async or back; --reflex\n"
-	           "               allows it again\n"
+	           "  --no-reflex  never use the game's Reflex (NV_low_latency2) interval or AMD Anti-Lag maxFPS with async\n"
+	           "               or back; --reflex allows them again\n"
 	           "  --compositor-gap US  (experimental) after each capped present, hold the game's next GPU work for\n"
 	           "               US microseconds (0-3000, 0 = off) so the compositor gets the GPU for the frame just\n"
 	           "               presented first: steadier screen times under VRR\n"
@@ -80,6 +80,7 @@ const char *methodName(uint32_t m)
 	case pml::CapMethod::Predictive: return "predictive edge sync (frame start delayed after the present)";
 	case pml::CapMethod::PredictiveFrameThread:
 		return "predictive edge sync (frame start delayed on the game's frame-pacing thread)";
+	case pml::CapMethod::AntiLag: return "AMD Anti-Lag maxFPS";
 	}
 	return "?";
 }

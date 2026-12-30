@@ -240,6 +240,7 @@ private:
 	Entry *findEntry(uint64_t presentId);
 	void drainLocked();
 	void emitLocked(Entry &entry, bool lost);
+	bool readyTimeReplaced(const Entry &entry) const;
 	void retireLocked();
 	void releaseSlotLocked(Entry &entry);
 	bool toMonotonic(uint32_t domain, uint64_t domainId, uint32_t stage, uint64_t time, uint64_t *out);

@@ -4,7 +4,10 @@
 // The fake follows the VK_EXT_present_timing semantics as documented and observed on the NVIDIA driver:
 // reports are removed from the queue when returned complete, the queue refuses new timed presents
 // when full, ALLOW_PARTIAL / ALLOW_OUT_OF_ORDER change what is returned, the stage list of a complete
-// report has every requested stage (time 0 = no result).
+// report has every requested stage (time 0 = no result). Mesa's common WSI (RADV, ANV, NVK, ...) differs in
+// ways the fake can switch on: its VK_TIME_DOMAIN_PRESENT_STAGE_LOCAL_EXT (id 0) is a different clock per stage
+// (QUEUE_OPERATIONS_END: the GPU timestamp in nanoseconds, IMAGE_FIRST_PIXEL_OUT: CLOCK_MONOTONIC from
+// wp_presentation), and it returns only complete reports.
 #include "timing_broker.hpp"
 
 #include <atomic>
@@ -45,6 +48,10 @@ public:
 	VkTimeDomainKHR domain = VK_TIME_DOMAIN_PRESENT_STAGE_LOCAL_EXT;
 	uint64_t domainId = 7;
 	int64_t domainOffset = 5'000'000'000;
+	std::map<uint32_t, int64_t> stageOffset;  // per-stage clocks (Mesa); a stage not listed uses domainOffset
+	bool increasingReady = false;             // ready times raised to the newest returned + 1 ns (Mesa)
+	uint64_t newestReady = 0;
+	bool completeOnly = false;                // reports only once complete, whatever the flags ask (Mesa)
 	uint64_t now = 10'000'000'000;
 	uint32_t queueSize = 8;
 	uint64_t propsCounter = 1, domainsCounter = 1;
@@ -75,13 +82,19 @@ public:
 		return true;
 	}
 
-	bool calibrate(VkTimeDomainKHR, uint64_t id, VkPresentStageFlagsEXT, uint64_t *mono, uint64_t *dom) override
+	int64_t offsetFor(uint32_t stage) const
+	{
+		auto it = stageOffset.find(stage);
+		return it == stageOffset.end() ? domainOffset : it->second;
+	}
+
+	bool calibrate(VkTimeDomainKHR, uint64_t id, VkPresentStageFlagsEXT stage, uint64_t *mono, uint64_t *dom) override
 	{
 		calibrateCalls++;
 		if (failCalibration)
 			return false;
 		*mono = now;
-		*dom = zeroForRetiredIds && id != domainId ? 0 : uint64_t(int64_t(now) + domainOffset);
+		*dom = zeroForRetiredIds && id != domainId ? 0 : uint64_t(int64_t(now) + offsetFor(stage));
 		return true;
 	}
 
@@ -115,7 +128,7 @@ public:
 		Slot *s = find(id);
 		ASSERT_NE(s, nullptr) << "no slot for id " << id;
 		int idx = __builtin_ctz(stage);
-		s->times[idx] = monoTime ? uint64_t(int64_t(monoTime) + domainOffset) : 0;
+		s->times[idx] = monoTime ? uint64_t(int64_t(monoTime) + offsetFor(stage)) : 0;
 		if (monoTime)
 			s->have |= stage;
 		// The driver reports complete as soon as every requested stage has a result.
@@ -135,7 +148,7 @@ public:
 		getPastCalls++;
 		if (getPastError != VK_SUCCESS)
 			return getPastError;
-		const bool partial = flags & VK_PAST_PRESENTATION_TIMING_ALLOW_PARTIAL_RESULTS_BIT_EXT;
+		const bool partial = !completeOnly && (flags & VK_PAST_PRESENTATION_TIMING_ALLOW_PARTIAL_RESULTS_BIT_EXT);
 		const bool ooo = flags & VK_PAST_PRESENTATION_TIMING_ALLOW_OUT_OF_ORDER_RESULTS_BIT_EXT;
 		props->timingPropertiesCounter = propsCounter;
 		props->timeDomainsCounter = domainsCounter;
@@ -174,8 +187,11 @@ public:
 					continue;
 				if (!s.complete && !(s.have & bit))
 					continue;
+				uint64_t time = s.times[idx];
+				if (increasingReady && bit == QOE && time)
+					time = newestReady = std::max(time, newestReady + 1);
 				if (w < cap)
-					el.pPresentStages[w] = {bit, s.times[idx]};
+					el.pPresentStages[w] = {bit, time};
 				w++;
 			}
 			el.presentStageCount = std::min(w, cap);
@@ -197,8 +213,11 @@ struct Fixture
 	std::unique_ptr<TimingBroker> broker;
 	uint32_t appQueue = 0;
 
-	explicit Fixture(IdMode mode = IdMode::Layer, uint32_t stages = QOE | FPO, uint32_t headroom = 16)
+	explicit Fixture(IdMode mode = IdMode::Layer, uint32_t stages = QOE | FPO, uint32_t headroom = 16,
+	                 void (*setup)(FakeDriver &) = nullptr)
 	{
+		if (setup)
+			setup(driver);
 		BrokerConfig cfg;
 		cfg.swapchainSerial = 1;
 		cfg.swapchainHandle = 0xabc;
@@ -347,6 +366,87 @@ TEST(Broker, InOrderRecordsConvertToMonotonic)
 		EXPECT_EQ(r.flags & (kFrameTimingLost | kFrameNotDisplayed | kFrameAppPresentId), 0u);
 	}
 	EXPECT_EQ(f.broker->stats().driverOutstanding, 0u);
+}
+
+// Mesa (RADV and the other drivers on its common WSI): one VK_TIME_DOMAIN_PRESENT_STAGE_LOCAL_EXT with id 0, but
+// QUEUE_OPERATIONS_END is the GPU clock (in ns) and IMAGE_FIRST_PIXEL_OUT is CLOCK_MONOTONIC, and only complete
+// reports come back.
+void mesaDriver(FakeDriver &d)
+{
+	d.domainId = 0;
+	d.stageOffset[QOE] = -6'000'000'000;  // the GPU clock: 6 s behind CLOCK_MONOTONIC
+	d.stageOffset[FPO] = 0;               // wp_presentation's clock is CLOCK_MONOTONIC
+	d.completeOnly = true;
+}
+
+TEST(Broker, MesaStageLocalDomainIsOneClockPerStage)
+{
+	Fixture f(IdMode::Layer, QOE | FPO, 16, mesaDriver);
+	for (int i = 0; i < 4; i++)
+	{
+		f.driver.now += 1'000'000;
+		f.present();
+	}
+	for (uint64_t id = 1; id <= 4; id++)
+		f.driver.finish(id, 20'000'000 + id * 1000, 30'000'000 + id * 4'166'667);
+	f.broker->poll();
+	ASSERT_EQ(f.records.size(), 4u);
+	for (uint64_t i = 0; i < 4; i++)
+	{
+		const FrameRecord &r = f.records[i];
+		EXPECT_EQ(r.readyNs, 20'000'000 + (i + 1) * 1000) << "QUEUE_OPERATIONS_END through the GPU clock's calibration";
+		EXPECT_EQ(r.screenNs, 30'000'000 + (i + 1) * 4'166'667) << "IMAGE_FIRST_PIXEL_OUT through its own (identity)";
+		EXPECT_TRUE(r.flags & kFrameDisplayed);
+	}
+	EXPECT_EQ(f.broker->stats().driverOutstanding, 0u);
+}
+
+TEST(Broker, MesaWithoutPartialResultsStillEmitsInOrder)
+{
+	Fixture f(IdMode::Layer, QOE | FPO, 16, mesaDriver);
+	f.present();
+	f.present();
+	// The GPU finished both, the compositor has shown neither: Mesa returns nothing yet.
+	f.driver.report(1, QOE, 20'000'000);
+	f.driver.report(2, QOE, 24'000'000);
+	f.broker->poll();
+	EXPECT_TRUE(f.records.empty());
+	f.driver.report(1, FPO, 33'000'000);
+	f.broker->poll();
+	ASSERT_EQ(f.records.size(), 1u);
+	EXPECT_EQ(f.records[0].readyNs, 20'000'000u);
+	EXPECT_EQ(f.records[0].screenNs, 33'000'000u);
+	// wp_presentation "discarded" (a mailbox image replaced): complete with a zero first-pixel time.
+	f.driver.report(2, FPO, 0, true);
+	f.broker->poll();
+	ASSERT_EQ(f.records.size(), 2u);
+	EXPECT_EQ(f.records[1].readyNs, 24'000'000u);
+	EXPECT_TRUE(f.records[1].flags & kFrameNotDisplayed);
+}
+
+// A v1 app on Mesa: the layer sends the app's VkPresentIdKHR ids as VkPresentId2KHR (layer.cpp), so the broker runs in
+// app-id mode and the reports come back with the app's ids.
+TEST(Broker, MesaAppIdsSentAsPresentId2AreMatched)
+{
+	Fixture f(IdMode::App, QOE | FPO, 16, mesaDriver);
+	for (uint64_t id : {101, 102, 103})
+	{
+		auto r = f.present(id);
+		EXPECT_FALSE(r.plan.inject);
+		EXPECT_EQ(r.id, id);
+	}
+	f.driver.finish(101, 20'000'000, 30'000'000);
+	f.driver.finish(102, 24'000'000, 34'000'000);
+	f.driver.finish(103, 28'000'000, 38'000'000);
+	f.broker->poll();
+	ASSERT_EQ(f.records.size(), 3u);
+	for (size_t i = 0; i < 3; i++)
+	{
+		EXPECT_EQ(f.records[i].presentId, 101 + i);
+		EXPECT_TRUE(f.records[i].flags & kFrameAppPresentId);
+		EXPECT_EQ(f.records[i].screenNs, 30'000'000 + i * 4'000'000);
+		EXPECT_FALSE(f.records[i].flags & kFrameTimingLost);
+	}
 }
 
 TEST(Broker, ReplacedImageIsCompleteButNotDisplayed)
@@ -1346,4 +1446,59 @@ TEST(Broker, NoInjectedIdWhenThePresentCannotCarryOne)
 	f.broker->poll();
 	ASSERT_EQ(f.records.size(), 1u) << "the CPU-side record is still written";
 	EXPECT_FALSE(f.records[0].flags & kFrameTimingRequested);
+}
+
+// Mailbox on Mesa: frame 1 is displayed, but the presents that replaced it were reported first, and Mesa raises frame 1's
+// ready time to theirs + 1 ns. That time is dropped and flagged; the display time and the other frames are untouched.
+TEST(Broker, ReadyTimeRaisedToALaterPresentsIsDropped)
+{
+	Fixture f;
+	f.driver.increasingReady = true;
+	const uint64_t start = f.driver.now;
+	for (int i = 0; i < 3; i++)
+	{
+		f.present();
+		f.driver.now += 1'000'000;
+	}
+	f.driver.report(1, QOE, start + 50'000);
+	for (uint64_t id : {2, 3})
+	{
+		f.driver.report(id, QOE, start + (id - 1) * 1'000'000 + 50'000);
+		f.driver.report(id, FPO, 0, true);   // discarded
+	}
+	f.broker->poll();
+	f.driver.report(1, FPO, start + 4'700'000);
+	f.broker->poll();
+	ASSERT_EQ(f.records.size(), 3u);
+	EXPECT_TRUE(f.records[0].flags & kFrameReadyReplaced);
+	EXPECT_EQ(f.records[0].readyNs, 0u);
+	EXPECT_EQ(f.records[0].screenNs, start + 4'700'000);
+	for (uint64_t i : {1, 2})
+	{
+		EXPECT_FALSE(f.records[i].flags & kFrameReadyReplaced) << i;
+		EXPECT_EQ(f.records[i].readyNs, start + i * 1'000'000 + 50'000);
+	}
+}
+
+// Reported in present order nothing is raised above a later present's time, even when the GPU is so far behind that a
+// frame ends after the next presents started.
+TEST(Broker, ReadyTimeAfterLaterPresentsStartedIsKept)
+{
+	Fixture f;
+	f.driver.increasingReady = true;
+	const uint64_t start = f.driver.now;
+	for (int i = 0; i < 3; i++)
+	{
+		f.present();
+		f.driver.now += 1'000'000;
+	}
+	for (uint64_t id = 1; id <= 3; id++)
+		f.driver.finish(id, start + 5'000'000 + id * 100, start + 8'000'000 + id * 1000);
+	f.broker->poll();
+	ASSERT_EQ(f.records.size(), 3u);
+	for (uint64_t i = 0; i < 3; i++)
+	{
+		EXPECT_FALSE(f.records[i].flags & kFrameReadyReplaced) << i;
+		EXPECT_EQ(f.records[i].readyNs, start + 5'000'000 + (i + 1) * 100);
+	}
 }

@@ -100,8 +100,12 @@ to `QUEUE_OPERATIONS_END` and leave every display column `NA`, rather than inven
 | `vkQueueSubmit` / `vkQueueSubmit2` (+`KHR`) | Wraps each batch with one pre-recorded command buffer of the layer before (resets its two queries, `TOP_OF_PIPE` timestamp) and one after (`BOTTOM_OF_PIPE` timestamp), on every graphics/compute queue (DXVK uses async compute too). The app's command buffers are never touched. See "GPU timestamps" below. |
 | `vkSetLatencySleepModeNV`, `vkLatencySleepNV` | The app's Reflex sleep mode and sleeps (DXVK/dxvk-nvapi, vkd3d-proton, native): the frame cap merges its interval into the mode and counts the presents per game frame from the sleeps (3.4.2). |
 | `vkSetLatencyMarkerNV` | Passed on unchanged. With a cap in use, the `presentID` of the out-of-band present markers is read: presents marked as one game frame's tell which frames the driver spaces by the Reflex interval (3.4.2, "Frame generation"). |
+| `vkAntiLagUpdateAMD` | AMD Anti-Lag in use (RADV): the frame cap goes into its `maxFPS` (3.3). |
 | `vkGetPastPresentationTimingEXT`, `vkSetSwapchainPresentTimingQueueSizeEXT` | The app uses present_timing itself: DXVK 3.1 sets a queue size, attaches `VkPresentTimingInfoEXT` (one stage) to every present and polls `vkGetPastPresentationTimingEXT` every frame for its frame pacing and DXGI frame statistics. The layer owns the driver's feedback queue and serves the app from a cache, so neither side steals the other's results (see below). |
 
+- **Without present timing** on a swapchain (a driver without `VK_EXT_present_timing`, or a surface without it), every
+  present still gets a CPU-side record (present start/end, cap wait) in the ring and the overlay: frame times and the
+  frame cap work, the display and GPU columns stay empty.
 - **No worker thread in M1.** Feedback is polled at present time (inside our `vkQueuePresentKHR` hook, and inside
   the app's own `vkGetPastPresentationTimingEXT` calls), under a per-swapchain mutex:
   - converts stage times to `CLOCK_MONOTONIC` with `vkGetCalibratedTimestampsKHR`, re-calibrated about once a second
@@ -161,7 +165,11 @@ to `QUEUE_OPERATIONS_END` and leave every display column `NA`, rather than inven
     warning. Covered by `e2e.proton` (`ProtonD3D12`, `tests/apps/d3d12_truth.cpp`: tearing only, and V-Sync toggled
     every 90 frames). An app that uses `VK_KHR_present_id` (v1: DXVK 2.x,
     vkd3d-proton, and DXVK 3.1 on surfaces without present_id2) also keeps its own IDs, and the layer matches its
-    timing reports by them. Otherwise the layer adds the bit and injects its own IDs. Swapchains without any IDs
+    timing reports by them. On NVIDIA they go down as they are; on Mesa (RADV, ANV, NVK: any driver other than
+    NVIDIA's proprietary one, by `VkPhysicalDeviceDriverProperties::driverID`) the layer adds `PRESENT_ID_2_BIT` and
+    sends the app's IDs as a `VkPresentId2KHR` in place of its `VkPresentIdKHR` (same values), because Mesa's timing
+    reports carry only present_id2 IDs (see below). `PRESENTMON_PRESENT_ID1=keep|convert` overrides the choice.
+    Otherwise the layer adds the bit and injects its own IDs. Swapchains without any IDs
     get no layer timing at all (matching reports by order alone misattributes them after a lost report).
   - Measured on this driver (615.78.08), which the v1 case relies on: `VkPastPresentationTimingEXT::presentId`
     carries v1 IDs too (the spec only promises IDs given through `VkPresentId2KHR`); v1 and v2 IDs share one
@@ -169,6 +177,17 @@ to `QUEUE_OPERATIONS_END` and leave every display column `NA`, rather than inven
     nodes, the `VkPresentId2KHR` value wins and the v1 value is ignored, so the layer must never add its own
     `VkPresentId2KHR` next to an app's v1 IDs. If a driver reported 0 for v1 IDs, the reports would go unmatched
     and the layer would switch its timing off for that swapchain after 64 lost entries.
+  - Mesa is that driver (`src/vulkan/wsi/wsi_common.c`, 26.3; measured on RADV, see FINDINGS). A timing
+    request's ID comes only from `VkPresentId2KHR` (0 for a v1 ID), so a v1 app's IDs are sent as present_id2 there
+    (above). Both of Mesa's wait functions wait on the same per-swapchain ID, so the app's `vkWaitForPresentKHR` still
+    works with IDs it gave as v1. Mesa offers only `VK_TIME_DOMAIN_PRESENT_STAGE_LOCAL_EXT` (ID 0), but that is a
+    different clock per stage: `QUEUE_OPERATIONS_END` is the GPU timestamp in nanoseconds, `IMAGE_FIRST_PIXEL_OUT`
+    is CLOCK_MONOTONIC from `wp_presentation`. The layer calibrates each stage on its own (it always did), and the
+    broker tests cover this model (`Broker.Mesa*`).
+  - Mesa raises a ready time that is below the newest one it returned to that one + 1 ns. The layer takes reports out of
+    order, so a displayed mailbox or immediate frame got a later present's ready time. The broker drops such a time and
+    sets `kFrameReadyReplaced`; the GPU timer then takes the work submitted before the present and uses its end as the
+    ready time.
   - Per present, the stage mask sent to the driver is the union of the app's stages and ours; the app's time domain,
     target time and flags are kept as they are.
   - The app's `vkGetPastPresentationTimingEXT` returns only presents the app asked about, only the stages it asked
@@ -453,6 +472,12 @@ is front edge sync whose frames also start just in time (below).
    present-side wait covers and the layer retries every second); the app's mode is restored when the cap goes.
    NVIDIA (615, 620) enforces the interval even with `lowLatencyMode` false, a constant 0.05 ms long (10.05 ms for
    10 ms, 16.72 ms for 16.67 ms).
+   **AMD Anti-Lag** (`VK_AMD_anti_lag`, RADV) works the same way: the app called `vkAntiLagUpdateAMD` with anti-lag on at
+   the start of a frame in the last 500 ms, so the layer lowers the `maxFPS` of the app's next calls to the cap (the
+   app's own lower maxFPS stays) and waits nowhere else; RADV then sleeps in that call, on the game thread, before the
+   frame. There is no driver state to restore: the app sends its data every frame. maxFPS counts game frames and is a
+   whole number, so a fractional cap (59.94) stays at the present. Measured on an RX 9070 XT: 99.99 fps for a cap of 100
+   (`test_antilag_max_fps`). `PRESENTMON_CAP_REFLEX=0` / `--no-reflex` turn off both.
 2. **Frame-thread hold** (async and back edge placement; predictive uses it for its frame-start delay): the app has a frame-pacing thread that releases its game thread, and the
    layer holds that thread instead of the present (`SwapchainState::FrameHold`), as DXVK's and vkd3d-proton's own
    limiters do:
@@ -828,7 +853,8 @@ Everything runs from `ctest` inside the Plasma session, with no prompts and no s
   - Fix in M3: take the game thread's timing from the Reflex / latency markers DXVK forwards (`appPropagated*`
     fields).
 - **Driver-specific behaviour the layer relies on** (NVIDIA 615.78.08, see 3.1): v1 present IDs in timing reports,
-  and the shared v1/v2 ID namespace. Both were measured; other drivers may differ.
+  and the shared v1/v2 ID namespace. Both were measured. Mesa does not report v1 IDs; there the
+  layer sends v1 IDs as present_id2 (3.1). Other drivers may differ again.
 - **VRR follows KWin's active window, not the game.** With the output's VRR policy Automatic, KWin 6.8.2 decides
   for every frame: VRR is on only while the *active* window is fullscreen on that output
   (`src/compositor.cpp:877-889`; no timer or frame-rate rule). A click on any other window, even on another

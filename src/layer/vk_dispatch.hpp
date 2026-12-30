@@ -64,7 +64,8 @@ struct InstanceDispatch
 	X(LatencySleepNV) \
 	X(SetLatencyMarkerNV) \
 	X(WaitForPresentKHR) \
-	X(WaitForPresent2KHR)
+	X(WaitForPresent2KHR) \
+	X(AntiLagUpdateAMD)
 
 struct DeviceDispatch
 {

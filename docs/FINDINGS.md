@@ -11,7 +11,8 @@ The numbers come from one test system unless stated otherwise:
   165 Hz with VRR (48-180 Hz).
 - **Proton:** GE-Proton 11 (DXVK v3.1.1-134-g2cb40186c), plus a Proton 11 build with vkd3d-proton.
 
-Other drivers and compositors may behave differently. AMD/Mesa is untested; see the end of this file.
+Other drivers and compositors may behave differently. What was measured on AMD
+(RADV) is at the end of this file.
 
 ---
 
@@ -106,7 +107,8 @@ Read this before writing any limiter, latency feature or presenter patch.
   `DXVK_FRAME_RATE`, FIFO frames get target times `reference + (id - refId) * interval` and the frame thread sleeps
   to them. That is DXVK's limiter now.
 - **`presentImage` takes `m_timingMutex` for FIFO presents.** Anything that blocks inside the timing poll also
-  blocks FIFO presents. Mailbox and immediate presents don't take it.
+  blocks FIFO presents. Mailbox and immediate presents don't take it. **DXVK 3.2 takes it for every present**, so there
+  a held timing poll blocks those too (section 6).
 - **vkd3d-proton.** Its wait worker calls `vkWaitForPresent2KHR(UINT64_MAX)` only for FIFO presents, then
   `VKD3D_FRAME_RATE`'s sleep, then releases the frame latency fence. With V-Sync off it waits on a timeline
   semaphore instead.
@@ -137,6 +139,10 @@ Latency at 100 fps, from the game's frame start to the first pixel (medians of 2
   - DXVK 3.1.1+ with V-Sync on. Holding the poll there blocks FIFO presents through `m_timingMutex`; we measured
     29 ms and an uneven rate.
   - vkd3d-proton with V-Sync off.
+  - DXVK 3.2 with V-Sync off: the layer still holds the timing poll, but `presentImage` now waits for the mutex the
+    poll is under, and two frames queue. At 100 fps (DXVK v3.2-24, RADV, 60 Hz virtual screen, one run each): game's own
+    cap 11.0 ms, `DXVK_FRAME_RATE` 10.1 ms, MangoHud late 18.6 ms, the layer 27.1 ms. The rate is exact; only latency
+    suffers. The cause is in DXVK's source (`dxvk_presenter.cpp`), not in the GPU driver. Not solved yet.
 
   Use the game's own cap, `DXVK_FRAME_RATE`/`VKD3D_FRAME_RATE`, or Reflex there.
 - **Engage a hold only on a steady pattern.** We require 8+ calls in a row, the last within max(100 ms, 3 frame
@@ -472,7 +478,51 @@ Latency at 100 fps, from the game's frame start to the first pixel (medians of 2
 
 ## AMD / Mesa
 
-Untested so far: the project was developed on NVIDIA. Mesa's RADV has `VK_EXT_present_timing` on Wayland from
-Mesa 26.1. Without it, display columns read NA and the VRR readout stays empty, while frame times, CPU/GPU numbers and
-the frame cap still work. AMD's Anti-Lag (`VK_AMD_anti_lag`, with a `maxFPS` field) would be the counterpart of the
-Reflex cap path; it is not implemented yet. Reports from AMD systems are welcome.
+Measured on a Radeon RX 9070 XT with RADV (Mesa 26.3.3) under KWin's virtual backend, a 60 Hz output without VRR. **Not
+measured:** a real AMD-driven screen, VRR, a real game, an older AMD generation, and the other Mesa drivers (ANV, NVK),
+which share the window system code but were not run. Items marked *(source)* were read in Mesa's source, not measured.
+
+- **What RADV's present timing gives on Wayland:** `QUEUE_OPERATIONS_END` + `IMAGE_FIRST_PIXEL_OUT`; no absolute or
+  relative target times. Only complete reports, no partial results *(source)*. On Xwayland there are no display times,
+  as on NVIDIA.
+- **One time domain, two clocks.** RADV offers only `VK_TIME_DOMAIN_PRESENT_STAGE_LOCAL_EXT` (ID 0). For
+  `QUEUE_OPERATIONS_END` it is the GPU timestamp in nanoseconds (14.3 s away from CLOCK_MONOTONIC in our run), for
+  `IMAGE_FIRST_PIXEL_OUT` it is CLOCK_MONOTONIC (30 ns away). Calibrate each stage on its own; one offset for both puts the
+  ready time seconds off.
+- **Mesa does not report v1 present IDs.** Its timing reports carry only IDs given through `VkPresentId2KHR`; an
+  app's `VkPresentIdKHR` IDs come back as 0. NVIDIA reports both. An app with v1 IDs (as DXVK 2.x) got a display time on
+  0 of 80 frames. On every driver but NVIDIA's the layer now adds `PRESENT_ID_2` to such a swapchain and sends the app's
+  IDs as `VkPresentId2KHR`: 63 of 64 (the last was still on its way). The app's `vkWaitForPresentKHR` still works.
+  `PRESENTMON_PRESENT_ID1=keep|convert` forces either behaviour.
+- **Taking reports out of order overwrites ready times.** `vkGetPastPresentationTimingEXT` in Mesa makes the
+  `QUEUE_OPERATIONS_END` times it returns strictly increasing: `MAX2(time, newest returned + 1)`, with the comment "we
+  always retire in-order" (`wsi_common.c`). With `ALLOW_OUT_OF_ORDER_RESULTS` that does not hold. In mailbox and
+  immediate the displayed frame's report comes after those of the frames that replaced it, so its ready time becomes a
+  later present's + 1 ns, 1-6 ms too late at 1000 fps. The display time is right. It hit nearly every displayed frame.
+  The effect was worse than a wrong `ready` column: the GPU timer gave that frame the GPU work of the next ones, which
+  then had none (14,692 rows without GPU data in one uncapped 3 s run, now 1). On one queue a present cannot end after a
+  later one, so the layer recognises these times, drops them (`kFrameReadyReplaced`) and uses the end of the frame's own
+  GPU work.
+- **AMD Anti-Lag is the Reflex counterpart.** RADV sleeps inside the game's `vkAntiLagUpdateAMD` at the start of each
+  frame and honours `maxFPS` there. The layer's cap goes into that `maxFPS` while the game uses Anti-Lag. With `vk_truth
+  --anti-lag` and a 100 fps cap: 99.99 fps, interval deviation 0.02 ms, 8.9 ms slept in the app's update and 0.04 ms in
+  the present; the app's own lower maxFPS (50) stays. Two limits: maxFPS is whole frames per second (a fractional cap
+  stays at the present), and RADV spaces frames from the previous frame start, not on an absolute grid *(source)*.
+  vkd3d-proton 3.0+ is said to use the extension when a game turns Anti-Lag on; not checked, and no game was tried.
+- **GPU columns agree with the app's own timestamps** to 0.006 ms (median) at 3, 8 and 10 ms of GPU work.
+- **A light GPU load takes longer than calibrated.** `vk_truth --gpu-ms 3 --fps 60` really runs 5.2 ms: the card drops
+  to about 1.75 GHz, from 3.4 GHz in the calibration. Uncapped it is 2.9 ms. That is the GPU, not the measurement.
+- **Without present timing** (Mesa before 26.1), display columns read NA and the VRR readout stays empty. Frame times and
+  the frame cap work: every present gets a CPU-side record in the CSV and the overlay. GPU columns need a ready time, so
+  they stay empty too.
+
+**The live tests on a 60 Hz output.** These failed here and assume a faster screen, so they should fail on
+any GPU at 60 Hz:
+- `test_csv_truth` `test_fifo`, `test_v1_metrics` and `test_v2_metrics`, and `test_mangohud`: the last FIFO frames have no
+  display time. Their reports come up to 50 ms after the present, and the layer waits 30 ms (`kTeardownWaitMs`) when the
+  swapchain goes. With 80 ms the three `test_csv_truth` ones pass. A 60 Hz screen loses its last two frames this way.
+- `test_lifecycle` `KillNine` (wants over 200 frames in 2.5 s), `test_proton` `test_frame_capped_immediate` and the V-Sync
+  comparisons of `test_cap` (100 fps does not fit).
+
+`test_load`'s two `--gpu-ms` checks fail for the clock reason above, `test_cap`'s `test_dxvk` and `test_dxvk_edges` with
+DXVK 3.2 (section 6).

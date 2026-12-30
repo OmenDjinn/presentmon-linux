@@ -54,7 +54,8 @@ T *PresentChain::allocate(size_t bytes)
 }
 
 bool PresentChain::rebuild(const VkPresentInfoKHR &src, const VkPresentTimingInfoEXT *timings, const uint64_t *ids,
-                           VkResult *results, VkPresentInfoKHR *out, VkStructureType *unknownType)
+                           VkResult *results, VkPresentInfoKHR *out, VkStructureType *unknownType,
+                           bool dropPresentId1)
 {
 	used_ = 0;
 	*out = src;
@@ -63,14 +64,19 @@ bool PresentChain::rebuild(const VkPresentInfoKHR &src, const VkPresentTimingInf
 
 	const bool replaceTimings = timings != nullptr;
 	const bool replaceIds = ids != nullptr;
+	const bool dropId1 = dropPresentId1 && replaceIds;
+	auto isReplaced = [&](const VkBaseInStructure *n) {
+		return (replaceTimings && n->sType == VK_STRUCTURE_TYPE_PRESENT_TIMINGS_INFO_EXT) ||
+		       (replaceIds && n->sType == VK_STRUCTURE_TYPE_PRESENT_ID_2_KHR) ||
+		       (dropId1 && n->sType == VK_STRUCTURE_TYPE_PRESENT_ID_KHR);
+	};
 
 	// The last node of the application's chain that we replace. Everything before it has to be
 	// copied (its pNext must change); everything after it is shared by pointer.
 	const VkBaseInStructure *lastReplaced = nullptr;
 	for (auto *n = static_cast<const VkBaseInStructure *>(src.pNext); n; n = n->pNext)
 	{
-		if ((replaceTimings && n->sType == VK_STRUCTURE_TYPE_PRESENT_TIMINGS_INFO_EXT) ||
-		    (replaceIds && n->sType == VK_STRUCTURE_TYPE_PRESENT_ID_2_KHR))
+		if (isReplaced(n))
 			lastReplaced = n;
 	}
 
@@ -80,9 +86,7 @@ bool PresentChain::rebuild(const VkPresentInfoKHR &src, const VkPresentTimingInf
 	{
 		for (auto *n = static_cast<const VkBaseInStructure *>(src.pNext);; n = n->pNext)
 		{
-			const bool isReplaced = (replaceTimings && n->sType == VK_STRUCTURE_TYPE_PRESENT_TIMINGS_INFO_EXT) ||
-			                        (replaceIds && n->sType == VK_STRUCTURE_TYPE_PRESENT_ID_2_KHR);
-			if (!isReplaced)
+			if (!isReplaced(n))
 			{
 				size_t size = knownPresentNodeSize(n->sType);
 				if (!size)
