@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.25)
-project(presentmon_linux VERSION 0.2.0 LANGUAGES C CXX)
+project(presentmon_linux VERSION 0.2.1 LANGUAGES C CXX)
 
 # ---------------------------------------------------------------------------------------
 # Global settings

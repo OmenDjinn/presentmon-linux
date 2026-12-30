@@ -10,7 +10,7 @@
 
 namespace pml::cli {
 
-const char *versionString() { return "presentmon-linux 0.2.0"; }
+const char *versionString() { return "presentmon-linux 0.2.1"; }
 
 bool matchArg(const std::string &arg, const char *option)
 {
