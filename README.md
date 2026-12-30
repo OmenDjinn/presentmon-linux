@@ -240,12 +240,13 @@ Live, from another terminal (or the GUI's Live page, "Frame cap"):
     presentmon cap status
 
 Where the layer waits, by what the game offers: through the game's Reflex interval (Reflex games); on DXVK's or
-vkd3d-proton's frame-pacing thread, as their own limiters do (DXVK with V-Sync off, vkd3d-proton with V-Sync on);
-else after the present, like MangoHud. Measured at 100 fps: as fast as the game's own cap in native Vulkan games, in
-DXVK games with V-Sync off (about 10 ms against MangoHud's 18-21) and vkd3d-proton games with V-Sync on (8-9
-against 28-29);
-in DXVK games with V-Sync on the game's own limiter or `DXVK_FRAME_RATE` is a frame faster than both. The overlay's
-"Cap" line and `presentmon cap status` show the rate and method in force.
+vkd3d-proton's frame-pacing thread, as their own limiters do (DXVK 3.1.x with V-Sync off, DXVK 3.2 and vkd3d-proton
+with V-Sync on); else after the present, like MangoHud. Measured at 100 fps: as fast as the game's own cap in native
+Vulkan games and wherever it reaches the pacing thread: DXVK 3.1.x with V-Sync off (about 10 ms against MangoHud's
+18-21), DXVK 3.2 with V-Sync on (5.5 against 14.6, another machine) and vkd3d-proton with V-Sync on (8-9 against
+28-29). In DXVK 3.2 games with V-Sync off and DXVK 3.1.x games with V-Sync on it is level with MangoHud, and the
+game's own limiter or `DXVK_FRAME_RATE` is a frame faster than both. The overlay's "Cap" line and
+`presentmon cap status` show the rate and method in force.
 
 **Frame generation.** The cap is the presented rate: with a 2x generator, `presentmon cap 141` paces the game at
 70.5 fps and 141 frames reach the screen. Once the layer knows how the game presents, it does not wait where it

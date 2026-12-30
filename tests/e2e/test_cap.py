@@ -485,10 +485,12 @@ class CapCompare(pt.LiveCase):
         return out
 
     def test_dxvk(self):
-        """V-Sync off (sync 0). DXVK's frame thread polls the present timing (VK_EXT_present_timing, which the layer
-        offers on NVIDIA) once per frame before it releases the game thread: the layer's late cap holds that poll,
-        so it has the game's own latency. MangoHud (and the layer's early placement) wait on DXVK's submit thread
-        and cost a frame. Needs a DXVK with present-timing support (3.1.1+); older ones fall back to the late wait."""
+        """V-Sync off (sync 0). DXVK's frame thread polls the present timing (VK_EXT_present_timing) once per frame
+        before it releases the game thread. In 3.1.x the layer's late cap holds that poll, so it has the game's own
+        latency; MangoHud (and the layer's early placement) wait on DXVK's submit thread and cost a frame. DXVK 3.2
+        polls under a lock that every present takes: a hold there costs two frames (24 ms against the game cap's 5
+        and MangoHud's 14, 100 fps on a 60 Hz virtual output), so the layer must notice and wait late, as MangoHud.
+        A DXVK without present timing gets the late wait as well."""
         r = self.dxvk_compare("D3D11 under Proton/DXVK, V-Sync off", 0, [
             ("game cap", ["--fps", "%g" % TARGET], {}),
             ("layer late", ["--allow-uncapped"], layer_cap(TARGET)),
@@ -505,14 +507,18 @@ class CapCompare(pt.LiveCase):
                             "holding DXVK's frame thread saves about a frame against a present-thread wait")
             self.assertLess(late["lat_ms"], r["game cap"]["lat_ms"] + frame / 2, "about the game's own latency")
         else:
-            print("[measure] the frame-thread hold did not engage (DXVK without present timing?): %s"
+            print("[measure] no frame-thread hold (DXVK 3.2, or one without present timing): %s"
                   % late.get("method"), flush=True)
+            self.assertIn("present wait (late)", late.get("method", ""))
+            self.assertLess(late["lat_ms"], r["MangoHud late"]["lat_ms"] + 1000.0 / TARGET / 4,
+                            "no slower than the same wait in MangoHud: no hold adds to it")
 
     def test_dxvk_edges(self):
         """V-Sync off with uneven CPU work (1-5 ms per frame) under DXVK: async (the frame-thread hold), front edge
         (a wait on DXVK's submit thread) and predictive (the hold delays the game's frame start, the submit thread
         waits for the grid). Predictive's lead converges over about 6 s and drains a queued frame once on the way
-        (one late frame): its latency and steady lows are from the second half of the run."""
+        (one late frame): its latency and steady lows are from the second half of the run. DXVK 3.2: no hold
+        (test_dxvk), so async waits late and predictive delays the frame start after the present."""
         r = self.dxvk_compare("D3D11 under Proton/DXVK, V-Sync off, work 1-5 ms (steady: after 7 s)", 0, [
             ("game cap", ["--fps", "%g" % TARGET, "--jitter-ms", "4"], {}),
             ("async", ["--allow-uncapped", "--jitter-ms", "4"], layer_cap(TARGET, "async")),
@@ -524,16 +530,24 @@ class CapCompare(pt.LiveCase):
             self.assertLess(abs(r[name]["err_pct"]), 0.3, name)
         for name in ("front edge", "predictive"):
             self.assertGreater(r[name]["steady_low01_fps"], 0.97 * TARGET, "%s: 0.1 %% low close to the cap" % name)
-        self.assertLess(r["predictive"]["present_sd_ms"], r["async"]["present_sd_ms"] / 3,
-                        "predictive spaces the presents more evenly than async")
+        if "frame thread" in r["async"].get("method", ""):
+            self.assertLess(r["predictive"]["present_sd_ms"], r["async"]["present_sd_ms"] / 3,
+                            "predictive spaces the presents more evenly than async")
+        else:
+            # The late wait on DXVK's submit thread: a finished frame is queued behind it, so async's presents are on
+            # the grid too, whatever the work (measured with DXVK 3.2: sd 0.01 ms, predictive 0.00).
+            for name in ("async", "predictive"):
+                self.assertLess(r[name]["present_sd_ms"], 0.3, "%s: presents on the grid" % name)
+            self.assertLess(r["async"]["lat_ms"], r["front edge"]["lat_ms"] - 5.0,
+                            "async: no hold that keeps finished frames from being presented")
         self.assertLess(r["predictive"]["lat_ms"], r["front edge"]["lat_ms"] - 5.0,
                         "predictive: the game's frame starts just in time, not two slots early")
 
     def test_dxvk_vsync(self):
-        """V-Sync on (sync 1, FIFO). DXVK 3.1.1+ with present timing does not wait for FIFO presents, and its timing
-        poll holds a lock its submit thread needs for FIFO presents, so the layer stays on the late wait here: a
-        frame more latency than DXVK_FRAME_RATE, as MangoHud. (Older DXVK waits for every FIFO present, which the
-        layer holds instead: see test_vkd3d_vsync.)"""
+        """V-Sync on (sync 1, FIFO). DXVK 3.1.x with present timing does not wait for FIFO presents, and its timing
+        poll holds a lock its submit thread needs for FIFO presents, so the layer stays on the late wait there: a
+        frame more latency than DXVK_FRAME_RATE, as MangoHud. DXVK 3.2 and those before present timing wait for every
+        FIFO present, which the layer holds instead (as in test_vkd3d_vsync): the game's own latency."""
         r = self.dxvk_compare("D3D11 under Proton/DXVK, V-Sync on", 1, [
             ("game cap", ["--fps", "%g" % TARGET], {}),
             ("layer late", [], layer_cap(TARGET)),

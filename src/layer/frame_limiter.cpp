@@ -8,6 +8,7 @@
 #include <cmath>
 #include <ctime>
 #include <sys/prctl.h>
+#include <utility>
 
 #if defined(__x86_64__) || defined(__i386__)
 #include <immintrin.h>
@@ -249,6 +250,28 @@ void EdgePredictor::add(int64_t slackNs, uint64_t intervalNs)
 	windowCount_ = 0;
 	windows_++;
 	lastMin_ = windowMin_;
+}
+
+bool HoldBlockProbe::onPresent(uint64_t arrivalNs, uint64_t lastSubmitNs, uint64_t holdStartNs, uint64_t holdEndNs,
+                               uint64_t intervalNs)
+{
+	const uint64_t previous = std::exchange(lastArrivalNs_, arrivalNs);
+	if (blocks() || intervalNs == 0 || holdStartNs == 0 || arrivalNs < holdStartNs)
+		return false;
+	if (holdEndNs < holdStartNs)
+	{
+		if (arrivalNs - holdStartNs >= kMinInsideNs)
+			blocked_ = 0;
+		return false;
+	}
+	// The submit must belong to this present: an app that submits on another thread shows nothing.
+	if (lastSubmitNs == 0 || lastSubmitNs <= previous || lastSubmitNs >= holdEndNs)
+		return false;
+	if (arrivalNs < holdEndNs || arrivalNs - holdEndNs > kMaxReleaseNs)
+		return false;
+	if (holdEndNs - std::max(holdStartNs, lastSubmitNs) < std::min(kMinBlockedNs, intervalNs / 8))
+		return false;
+	return ++blocked_ >= kBlockedInARow;
 }
 
 uint64_t delayUntil(WaitClock &clock, uint64_t targetNs, uint64_t maxNs)
