@@ -87,8 +87,11 @@ if(PML_BUILD_TESTS)
 		set_target_properties(pml_timing_probe PROPERTIES OUTPUT_NAME timing_probe)
 	endif()
 
-	add_executable(pml_layer_tests tests/broker_tests.cpp tests/cap_tests.cpp tests/chain_tests.cpp tests/fg_tests.cpp tests/gpu_tests.cpp tests/limiter_tests.cpp tests/process_tests.cpp)
-	target_link_libraries(pml_layer_tests PRIVATE pml_layer_core GTest::gtest_main)
+	add_executable(pml_layer_tests tests/broker_tests.cpp tests/cap_tests.cpp tests/chain_tests.cpp tests/fg_tests.cpp tests/gpu_tests.cpp tests/instance_tests.cpp tests/limiter_tests.cpp tests/process_tests.cpp)
+	target_link_libraries(pml_layer_tests PRIVATE pml_layer_core GTest::gtest_main ${CMAKE_DL_LIBS})
+	# (instance_tests loads the finished layer library)
+	target_compile_definitions(pml_layer_tests PRIVATE PML_TEST_LAYER_LIBRARY="$<TARGET_FILE:VkLayer_presentmon>")
+	add_dependencies(pml_layer_tests VkLayer_presentmon)
 	target_compile_options(pml_layer_tests PRIVATE ${PML_WARNINGS})
 	add_test(NAME pml_layer_tests COMMAND pml_layer_tests)
 

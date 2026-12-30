@@ -450,29 +450,20 @@ VKAPI_ATTR VkResult VKAPI_CALL hookCreateInstance(const VkInstanceCreateInfo *pC
 		return VK_ERROR_INITIALIZATION_FAILED;
 
 	// Extra instance extensions: VK_KHR_get_surface_capabilities2 (surface timing/present-id caps)
-	// and VK_KHR_get_physical_device_properties2, when available and the app uses surfaces at all.
+	// and VK_KHR_get_physical_device_properties2, when the app uses surfaces at all. What the chain below supports
+	// cannot be asked here: before there is an instance, a layer may ask the next one for vkCreateInstance only (Mesa's
+	// device-select layer, installed with the AMD and Intel drivers, crashes on any other name). The loader leaves out
+	// what a driver does not have; if one is refused all the same, the app's own list is used.
 	std::vector<const char *> extensions(pCreateInfo->ppEnabledExtensionNames,
 	                                     pCreateInfo->ppEnabledExtensionNames + pCreateInfo->enabledExtensionCount);
 	VkInstanceCreateInfo modified = *pCreateInfo;
 	bool addedSurfaceCaps2 = false;
-	auto enumerate = reinterpret_cast<PFN_vkEnumerateInstanceExtensionProperties>(
-		nextGipa(VK_NULL_HANDLE, "vkEnumerateInstanceExtensionProperties"));
-	const bool usesSurfaces = hasName(extensions.data(), uint32_t(extensions.size()), VK_KHR_SURFACE_EXTENSION_NAME);
-	if (enumerate && usesSurfaces)
+	if (hasName(extensions.data(), uint32_t(extensions.size()), VK_KHR_SURFACE_EXTENSION_NAME))
 	{
-		uint32_t count = 0;
-		std::vector<VkExtensionProperties> available;
-		if (enumerate(nullptr, &count, nullptr) == VK_SUCCESS && count)
-		{
-			available.resize(count);
-			if (enumerate(nullptr, &count, available.data()) < 0)
-				available.clear();
-			available.resize(std::min<size_t>(available.size(), count));
-		}
 		for (const char *wanted : {VK_KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME,
 		                           VK_KHR_GET_PHYSICAL_DEVICE_PROPERTIES_2_EXTENSION_NAME})
 		{
-			if (!hasName(extensions.data(), uint32_t(extensions.size()), wanted) && hasName(available, wanted))
+			if (!hasName(extensions.data(), uint32_t(extensions.size()), wanted))
 			{
 				extensions.push_back(wanted);
 				if (!std::strcmp(wanted, VK_KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME))
@@ -483,8 +474,15 @@ VKAPI_ATTR VkResult VKAPI_CALL hookCreateInstance(const VkInstanceCreateInfo *pC
 		modified.ppEnabledExtensionNames = extensions.data();
 	}
 
-	link->u.pLayerInfo = link->u.pLayerInfo->pNext;
+	VkLayerInstanceLink *const below = link->u.pLayerInfo->pNext;
+	link->u.pLayerInfo = below;
 	VkResult result = nextCreate(&modified, pAllocator, pInstance);
+	if (result == VK_ERROR_EXTENSION_NOT_PRESENT && modified.enabledExtensionCount != pCreateInfo->enabledExtensionCount)
+	{
+		link->u.pLayerInfo = below;  // the layers below have moved it on
+		addedSurfaceCaps2 = false;
+		result = nextCreate(pCreateInfo, pAllocator, pInstance);
+	}
 	if (result != VK_SUCCESS)
 	{
 		return result;
