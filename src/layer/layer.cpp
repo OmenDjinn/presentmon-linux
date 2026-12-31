@@ -151,6 +151,10 @@ struct SwapchainState
 		std::atomic<uint64_t> lastPollNs{0};       // the app's last present-timing poll from another thread
 		std::atomic<uint32_t> pollStreak{0};       // ... and how many came in a row
 		std::atomic<uint64_t> pendingWaitNs{0};    // held since the last present (goes into the next record)
+		// Do the poll holds block the app's presents (HoldBlockProbe)? The last one, and the present path's verdict.
+		std::atomic<uint64_t> pollHoldStartNs{0};
+		std::atomic<uint64_t> pollHoldEndNs{0};    // before its start: it is running
+		HoldBlockProbe blockProbe;                 // present path only
 		// Predictive placement: the hold delays the game's next frame to predictTargetNs (the next present deadline
 		// minus EdgePredictor's lead, published by the present path) instead of pacing on a grid of its own; the
 		// present-side front edge wait paces the presents.
@@ -214,6 +218,9 @@ struct DeviceState
 	std::atomic<uint32_t> managedSwapchains{0};
 	// Compositor gap (CapControl::compositorGapUs): queue submissions wait until then (0: none).
 	std::atomic<uint64_t> submitHoldUntilNs{0};
+	// Holding the app's present-timing poll blocks its presents (HoldBlockProbe): not used on this device again. The
+	// app's code decides that, not the swapchain, so the next swapchain does not have to find it out anew.
+	std::atomic<bool> pollHoldBlocks{false};
 	std::unique_ptr<GpuTimer> gpu;    // GPU timestamps around submissions (null: unavailable or PRESENTMON_GPU=0)
 	// Presents per game frame counted on a swapchain that was destroyed (FgClassifier::carry), by its surface, for
 	// the next swapchain of that window: a resolution change must not make the cap count for 48 game frames again.
@@ -1430,6 +1437,15 @@ void updateRefreshDuration(DeviceState &dev, SwapchainState &sw, uint64_t nowNs)
 	        (unsigned long long)props.refreshDuration, props.refreshDuration ? 1e9 / double(props.refreshDuration) : 0.0);
 }
 
+// When this thread's last queue submission returned (0: none since a cap was set), for HoldBlockProbe.
+thread_local uint64_t threadLastSubmitNs = 0;
+
+void noteSubmit()
+{
+	if (CapRuntime::get().everActive())
+		threadLastSubmitNs = pml::monotonicNs();
+}
+
 struct CapPlan
 {
 	std::shared_ptr<SwapchainState> sw;  // whose cap state is used: the largest known swapchain of the present
@@ -1673,12 +1689,20 @@ CapPlan planCap(DeviceState &dev, const VkPresentInfoKHR *info, uint64_t nowNs)
 		return streak.load(std::memory_order_relaxed) >= kHoldMinStreak &&
 		       int64_t(nowNs - last.load(std::memory_order_relaxed)) < recentNs;
 	};
+	// DXVK 3.2 takes that lock for every present, V-Sync off too: found by watching the presents, not by version.
+	if (h.kind.load(std::memory_order_relaxed) == SwapchainState::FrameHold::TimingPoll &&
+	    h.blockProbe.onPresent(nowNs, threadLastSubmitNs, h.pollHoldStartNs.load(std::memory_order_acquire),
+	                           h.pollHoldEndNs.load(std::memory_order_acquire), interval) &&
+	    !dev.pollHoldBlocks.exchange(true, std::memory_order_relaxed))
+		PML_LOG(LogLevel::Info, "frame cap: holding the app's present-timing poll blocks its presents (DXVK 3.2 and "
+		                        "later); capping at the present instead");
 	uint32_t kind = SwapchainState::FrameHold::None;
 	if (interval && !early && fp.holdOk && nowNs >= h.blockedUntilNs)
 	{
 		if (steady(h.blockingStreak, h.lastBlockingNs))
 			kind = SwapchainState::FrameHold::PresentWait;
-		else if (!fifo && interval <= kMaxPollHoldNs && steady(h.pollStreak, h.lastPollNs))
+		else if (!fifo && !dev.pollHoldBlocks.load(std::memory_order_relaxed) && interval <= kMaxPollHoldNs &&
+		         steady(h.pollStreak, h.lastPollNs))
 			kind = SwapchainState::FrameHold::TimingPoll;
 	}
 	// The held thread must pace the presents: over a window of 32 they average at least 0.9 of the interval. If not
@@ -1845,7 +1869,9 @@ void holdTimingPoll(SwapchainState &sw)
 	if (presents <= h.lastHeldPresent)
 		return;   // nothing presented since the last hold: a repeated poll passes
 	h.lastHeldPresent = presents;
+	h.pollHoldStartNs.store(pml::monotonicNs(), std::memory_order_release);
 	holdLocked(h, interval);
+	h.pollHoldEndNs.store(pml::monotonicNs(), std::memory_order_release);
 }
 
 // Before the driver's present: the present-side wait for early and predictive placement. Predictive also notes how
@@ -2594,9 +2620,11 @@ VKAPI_ATTR VkResult VKAPI_CALL hookQueueSubmit(VkQueue queue, uint32_t count, co
 	if (!dev)
 		return VK_ERROR_INITIALIZATION_FAILED;
 	holdForCompositor(*dev);
-	if (!dev->gpu || family == UINT32_MAX)
-		return dev->dt.QueueSubmit(queue, count, submits, fence);
-	return dev->gpu->submit(dev->dt.QueueSubmit, queue, family, count, submits, fence);
+	const VkResult r = !dev->gpu || family == UINT32_MAX
+	                       ? dev->dt.QueueSubmit(queue, count, submits, fence)
+	                       : dev->gpu->submit(dev->dt.QueueSubmit, queue, family, count, submits, fence);
+	noteSubmit();
+	return r;
 }
 
 template <PFN_vkQueueSubmit2 DeviceDispatch::*Next>
@@ -2610,9 +2638,11 @@ VKAPI_ATTR VkResult VKAPI_CALL hookQueueSubmit2(VkQueue queue, uint32_t count, c
 	PFN_vkQueueSubmit2 next = (dev->dt).*Next;
 	if (!next)
 		next = dev->dt.QueueSubmit2 ? dev->dt.QueueSubmit2 : dev->dt.QueueSubmit2KHR;
-	if (!dev->gpu || family == UINT32_MAX)
-		return next(queue, count, submits, fence);
-	return dev->gpu->submit2(next, queue, family, count, submits, fence);
+	const VkResult r = !dev->gpu || family == UINT32_MAX
+	                       ? next(queue, count, submits, fence)
+	                       : dev->gpu->submit2(next, queue, family, count, submits, fence);
+	noteSubmit();
+	return r;
 }
 
 // ---------------------------------------------------------------------------------------

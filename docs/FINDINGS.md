@@ -105,10 +105,17 @@ Read this before writing any limiter, latency feature or presenter patch.
 - **Present timing replaces per-frame present waits.** When present timing is available, the frame thread does
   not call `vkWaitForPresent*` per frame (we saw two calls at start-up, 100 ms timeout). With
   `DXVK_FRAME_RATE`, FIFO frames get target times `reference + (id - refId) * interval` and the frame thread sleeps
-  to them. That is DXVK's limiter now.
-- **`presentImage` takes `m_timingMutex` for FIFO presents.** Anything that blocks inside the timing poll also
-  blocks FIFO presents. Mailbox and immediate presents don't take it. **DXVK 3.2 takes it for every present**, so there
-  a held timing poll blocks those too (section 6).
+  to them. That is DXVK's limiter now. DXVK 3.2 waits again for every FIFO present that has no target time (no
+  frame rate limit set in DXVK), before the poll and without the mutex.
+- **`presentImage` takes `m_timingMutex`: for FIFO presents in DXVK 3.1.x, for every present since 3.2** (commit
+  `0ac7e284e`, 2026-10-29, so some builds between the two as well). Anything
+  that blocks inside the timing poll also blocks those presents. In 3.1.x mailbox and immediate presents don't take
+  it. DXVK 3.2 computes each frame's target time under it, whatever the present mode.
+- **DXVK 3.2 with V-Sync off gives a layer no place to hold the frame thread** (read in `dxvk_presenter.cpp`, v3.2).
+  Per frame, the thread waits on DXVK's own condition variable, polls the timing with `m_timingMutex` held, sleeps
+  to a target time only if DXVK's own frame rate limit is set, and signals the latency event. The poll is its only
+  Vulkan call. To start the game's frame n+2 on time the signal for frame n must be late, and frame n+1 must be
+  presented during that delay: that takes a wait without the mutex, and there is none.
 - **vkd3d-proton.** Its wait worker calls `vkWaitForPresent2KHR(UINT64_MAX)` only for FIFO presents, then
   `VKD3D_FRAME_RATE`'s sleep, then releases the frame latency fence. With V-Sync off it waits on a timeline
   semaphore instead.
@@ -127,22 +134,36 @@ Latency at 100 fps, from the game's frame start to the first pixel (medians of 2
 | Case | Game's own cap | Wait in the present (MangoHud late) | Translation layer's limiter | presentmon-linux |
 |---|---|---|---|---|
 | Native Vulkan | 8-10 ms | 8-9 ms | - | 9 ms (late) |
-| DXVK, V-Sync off | 10 ms | 18-21 ms | `DXVK_FRAME_RATE` 9.5-9.9 ms | 9.7-10.6 ms (holds DXVK's timing poll) |
-| DXVK, V-Sync on | 10 ms | 18.5 ms | `DXVK_FRAME_RATE` 10 ms | 19.5 ms (late; see below) |
+| DXVK 3.1.x, V-Sync off | 10 ms | 18-21 ms | `DXVK_FRAME_RATE` 9.5-9.9 ms | 9.7-10.6 ms (holds DXVK's timing poll) |
+| DXVK 3.1.x, V-Sync on | 10 ms | 18.5 ms | `DXVK_FRAME_RATE` 10 ms | 19.5 ms (late; see below) |
+| DXVK 3.2, V-Sync off (*) | 5.5 ms | 14.4 ms | `DXVK_FRAME_RATE` 5.5 ms | 14.5 ms (late; 24.2 ms while it held the poll) |
+| DXVK 3.2, V-Sync on (*) | 5.5-5.6 ms | 14.6 ms | `DXVK_FRAME_RATE` 5.5-5.6 ms | 5.5 ms (holds its present wait) |
 | vkd3d-proton, V-Sync on | 7-9 ms | 28-29 ms | `VKD3D_FRAME_RATE` 8-10 ms | 8-9 ms (holds its present wait) |
+
+(*) 2026-12-30, RX 9070 XT, RADV (Mesa 26.3.3), GE-Proton11-17 (DXVK v3.2-24), a window in a private
+`kwin_wayland --virtual`: compare these two rows with each other, not with the ones above. V-Sync off: medians of 3
+runs (`DXVK_FRAME_RATE`: 2), V-Sync on: 2 runs.
 
 - **Waiting before the present ("early") adds about a frame everywhere** (native 18 ms, DXVK 28 ms).
 - **Holding the frame thread.** A layer can match the game's own latency by holding the call the translation
   layer's frame thread makes before it releases the game: the present wait (vkd3d-proton, older DXVK with V-Sync
-  on) or the present-timing poll (DXVK 3.1.1+, V-Sync off).
+  on; DXVK 3.2 too) or the present-timing poll (DXVK 3.1.1+ before 3.2, V-Sync off).
+- **A hold that blocks presents is worse than no hold.** DXVK 3.2 polls under the mutex every present takes (section
+  5). The hold then keeps the next, finished frame from being presented: 24.2 ms where the game's own cap has 5.5 and
+  a plain wait in the present 14.4. Its rate and its present intervals look perfect (100.000 fps, sd below 0.01 ms),
+  so neither shows the fault. What does: the presenting thread's last `vkQueueSubmit2` returns while the poll is held,
+  and its `vkQueuePresentKHR` comes only when the hold is over. The layer drops the poll hold for the rest of the
+  device's life after 8 such presents in a row and waits late (`HoldBlockProbe`); one present inside a running hold
+  resets the count. Another build with the same lock (proton-wineland 20261103) is recognised too: 24.4 -> 14.7 ms, one run.
+  With uneven work (1-5 ms): predictive 24.6 -> 15.0 ms, front edge 24.4, async 24.6 -> 14.6, the game's cap 7.6.
+  Async then spaces its presents evenly as well (sd 0.01 ms): a finished frame always waits behind the late wait.
+  That the hold stays on DXVK 3.1.x is covered by unit tests with a model of both locks only; no such build was at
+  hand to measure again.
 - **Not reachable from a layer:**
-  - DXVK 3.1.1+ with V-Sync on. Holding the poll there blocks FIFO presents through `m_timingMutex`; we measured
-    29 ms and an uneven rate.
+  - DXVK 3.2 with V-Sync off (section 5).
+  - DXVK 3.1.x with present timing and V-Sync on. Holding the poll there blocks FIFO presents through
+    `m_timingMutex`; we measured 29 ms and an uneven rate.
   - vkd3d-proton with V-Sync off.
-  - DXVK 3.2 with V-Sync off: the layer still holds the timing poll, but `presentImage` now waits for the mutex the
-    poll is under, and two frames queue. At 100 fps (DXVK v3.2-24, RADV, 60 Hz virtual screen, one run each): game's own
-    cap 11.0 ms, `DXVK_FRAME_RATE` 10.1 ms, MangoHud late 18.6 ms, the layer 27.1 ms. The rate is exact; only latency
-    suffers. The cause is in DXVK's source (`dxvk_presenter.cpp`), not in the GPU driver. Not solved yet.
 
   Use the game's own cap, `DXVK_FRAME_RATE`/`VKD3D_FRAME_RATE`, or Reflex there.
 - **Engage a hold only on a steady pattern.** We require 8+ calls in a row, the last within max(100 ms, 3 frame
@@ -524,5 +545,4 @@ any GPU at 60 Hz:
 - `test_lifecycle` `KillNine` (wants over 200 frames in 2.5 s), `test_proton` `test_frame_capped_immediate` and the V-Sync
   comparisons of `test_cap` (100 fps does not fit).
 
-`test_load`'s two `--gpu-ms` checks fail for the clock reason above, `test_cap`'s `test_dxvk` and `test_dxvk_edges` with
-DXVK 3.2 (section 6).
+`test_load`'s two `--gpu-ms` checks fail for the clock reason above.

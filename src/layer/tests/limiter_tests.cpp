@@ -551,3 +551,117 @@ TEST(CapPolicy, AntiLagMaxFps)
 	EXPECT_EQ(mergedAntiLagFps(200, 141), 141u);
 	EXPECT_EQ(mergedAntiLagFps(60, 0), 60u) << "no layer cap: the app's own";
 }
+
+// ---- HoldBlockProbe: does the hold on DXVK's timing poll block its presents? ----
+
+namespace {
+
+struct PollHoldRun
+{
+	int decidedAt = -1;              // the frame at which the probe found the presents blocked
+	std::vector<double> latencyMs;   // frame start to present
+};
+
+// DXVK with V-Sync off and the cap's hold in its frame thread's timing poll. A frame's work starts once frame
+// n - depth is released (2: IDXGIDevice1's maximum latency 1; 1: a game that waits for its own last frame), the
+// submit thread submits it and presents, the frame thread then polls and is held until the cap's deadline.
+// locked: a present takes the mutex the poll is held under (DXVK 3.2), so it starts only once the hold is over.
+PollHoldRun simulatePollHold(bool locked, const std::vector<uint64_t> &work, uint64_t T, size_t depth = 2)
+{
+	constexpr uint64_t us = 1000;
+	HoldBlockProbe probe;
+	PollHoldRun out;
+	const uint64_t t0 = ms(1000);
+	uint64_t deadline = 0, call = t0, submitFree = t0;
+	uint64_t holdStart[2] = {}, holdEnd[2] = {};   // of frame n-1, n-2
+	uint64_t released[2] = {t0, t0};               // ... and when they released the game
+	for (size_t n = 0; n < work.size(); n++)
+	{
+		const uint64_t start = std::max(released[depth - 1], call);
+		call = start + work[n];
+		const uint64_t submitted = std::max(call, submitFree) + 20 * us;
+		uint64_t arrival = submitted + 10 * us;
+		if (locked && submitted >= holdStart[0] && submitted < holdEnd[0])
+			arrival = holdEnd[0] + 30 * us;
+		// The last hold as the layer sees it when this present arrives: running ones have no end yet.
+		const size_t last = holdStart[0] && holdStart[0] <= arrival ? 0 : 1;
+		const uint64_t seenEnd = holdEnd[last] <= arrival ? holdEnd[last] : holdStart[last] - 1;
+		if (probe.onPresent(arrival, submitted, holdStart[last], holdStart[last] ? seenEnd : 0, T) && out.decidedAt < 0)
+			out.decidedAt = int(n);
+		out.latencyMs.push_back(double(arrival - start) / 1e6);
+		submitFree = arrival + 50 * us;
+		const uint64_t poll = std::max(submitFree, released[0]) + 5 * us;
+		deadline = deadline && poll <= deadline + T ? deadline + T : poll;
+		holdStart[1] = holdStart[0];
+		holdEnd[1] = holdEnd[0];
+		released[1] = released[0];
+		holdStart[0] = poll;
+		holdEnd[0] = std::max(poll, deadline);
+		released[0] = holdEnd[0] + 5 * us;
+	}
+	return out;
+}
+
+} // namespace
+
+TEST(HoldBlockProbe, FindsAHoldThatBlocksThePresents)
+{
+	const PollHoldRun run = simulatePollHold(true, jitteryWork(200, 1.0, 5.0), ms(10));
+	EXPECT_GT(mean(run.latencyMs, 20), 9.0) << "the model shows the cost: a finished frame waits out the hold";
+	EXPECT_GE(run.decidedAt, int(HoldBlockProbe::kBlockedInARow) - 1);
+	EXPECT_LT(run.decidedAt, 20);
+	// Also at a high cap, where a hold is short.
+	const PollHoldRun fast = simulatePollHold(true, jitteryWork(200, 0.2, 0.6), ms(2));
+	EXPECT_GE(fast.decidedAt, 0);
+	EXPECT_LT(fast.decidedAt, 40);
+}
+
+TEST(HoldBlockProbe, KeepsAHoldThatBlocksNothing)
+{
+	// Presents that don't take the poll's mutex (DXVK 3.1), from almost no work per frame to nearly the interval.
+	for (const auto &[lo, hi] : {std::pair{0.02, 0.05}, {0.3, 0.3}, {1.0, 1.0}, {1.0, 5.0}, {0.05, 9.9}, {9.0, 9.9}, {5.0, 14.0}})
+	{
+		const PollHoldRun run = simulatePollHold(false, jitteryWork(3000, lo, hi), ms(10));
+		EXPECT_EQ(run.decidedAt, -1) << lo << "-" << hi << " ms";
+		EXPECT_LT(mean(run.latencyMs, 20), (lo + hi) / 2 + 0.5) << lo << "-" << hi << " ms";
+	}
+}
+
+TEST(HoldBlockProbe, KeepsAHoldThePresentsNeverMeet)
+{
+	// A game that waits for its own last frame presents between holds: the mutex costs it nothing.
+	for (const auto &[lo, hi] : {std::pair{0.02, 0.05}, {1.0, 5.0}, {9.0, 9.9}})
+	{
+		const PollHoldRun run = simulatePollHold(true, jitteryWork(3000, lo, hi), ms(10), 1);
+		EXPECT_EQ(run.decidedAt, -1) << lo << "-" << hi << " ms";
+		EXPECT_LT(mean(run.latencyMs, 20), (lo + hi) / 2 + 0.5) << lo << "-" << hi << " ms";
+	}
+}
+
+TEST(HoldBlockProbe, OnlyBlockedPresentsInARowCount)
+{
+	HoldBlockProbe probe;
+	uint64_t t = ms(1000);
+	// A 10 ms hold that ends at t; its present was submitted 8 ms before and starts 50 us after.
+	const auto blockedPresent = [&] {
+		t += ms(10);
+		return probe.onPresent(t + 50'000, t - ms(8), t - ms(10), t, ms(10));
+	};
+	for (uint32_t i = 0; i + 1 < HoldBlockProbe::kBlockedInARow; i++)
+		EXPECT_FALSE(blockedPresent());
+	// One that arrives 3 ms into a running hold: the hold does not keep presents out.
+	t += ms(10);
+	EXPECT_FALSE(probe.onPresent(t, t - 20'000, t - ms(3), t - ms(4), ms(10)));
+	for (uint32_t i = 0; i + 1 < HoldBlockProbe::kBlockedInARow; i++)
+		EXPECT_FALSE(blockedPresent());
+	EXPECT_FALSE(probe.blocks());
+	// Neither a blocked present nor one inside a hold: no change.
+	t += ms(10);
+	EXPECT_FALSE(probe.onPresent(t, t - 20'000, t - ms(9), t - ms(5), ms(10))) << "submitted after the hold";
+	EXPECT_FALSE(probe.onPresent(t + ms(1), 0, t - ms(9), t + ms(1), ms(10))) << "submits on another thread";
+	EXPECT_FALSE(probe.onPresent(t + ms(2), t - ms(1), t - ms(9), t + ms(2), ms(10))) << "an earlier present's submit";
+	t += ms(10);
+	EXPECT_TRUE(blockedPresent()) << "said once";
+	EXPECT_TRUE(probe.blocks());
+	EXPECT_FALSE(blockedPresent());
+}

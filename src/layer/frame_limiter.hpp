@@ -181,6 +181,36 @@ private:
 // target). Returns the time waited (ns).
 uint64_t delayUntil(WaitClock &clock, uint64_t targetNs, uint64_t maxNs);
 
+// ---- Does the timing-poll hold block presents? ------------------------------------------------
+//
+// The late cap can hold DXVK's frame thread in its vkGetPastPresentationTimingEXT poll. DXVK makes that call under a
+// mutex; up to 3.1.x only FIFO presents took the same mutex, since 3.2 every present does. The hold then keeps the
+// next frame, already finished, from being presented, and costs latency instead of saving it (docs/FINDINGS.md 5).
+// No version is asked: the presenting thread shows it. It submits the frame's last work right before it presents, so
+//   * a submit made before a hold ended, with its present right after that end, waited for the hold: blocked;
+//   * a present that arrives while a hold is running proves that the hold blocks nothing.
+// Presents that say neither (no hold since the submit, a hold too short to tell) change nothing. A game that presents
+// only between holds is not blocked by them and keeps the hold.
+class HoldBlockProbe
+{
+public:
+	static constexpr uint32_t kBlockedInARow = 8;
+	static constexpr uint64_t kMinBlockedNs = 500'000;      // (min with T/8) a submit-to-present gap that counts
+	static constexpr uint64_t kMaxReleaseNs = 1'000'000;    // hold's end to the blocked present (a mutex hand-over)
+	static constexpr uint64_t kMinInsideNs = 200'000;       // into a running hold: past a present that raced its start
+
+	// A present that started at arrivalNs. lastSubmitNs: the presenting thread's last queue submission (0: none).
+	// holdStartNs / holdEndNs: the last hold; end < start while it is running (0, 0: none yet). True once, when the
+	// presents are found to be blocked.
+	bool onPresent(uint64_t arrivalNs, uint64_t lastSubmitNs, uint64_t holdStartNs, uint64_t holdEndNs,
+	               uint64_t intervalNs);
+	bool blocks() const { return blocked_ >= kBlockedInARow; }
+
+private:
+	uint64_t lastArrivalNs_ = 0;
+	uint32_t blocked_ = 0;   // blocked presents in a row
+};
+
 // ---- Policy ---------------------------------------------------------------------------------
 
 // Valid caps (the CLI, the GUI and PRESENTMON_FPS_CAP accept the same range); a control block value outside it

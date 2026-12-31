@@ -482,13 +482,18 @@ is front edge sync whose frames also start just in time (below).
    layer holds that thread instead of the present (`SwapchainState::FrameHold`), as DXVK's and vkd3d-proton's own
    limiters do:
    - the app blocks in `vkWaitForPresentKHR`/`2KHR` (timeout >= 100 ms) for 8+ presents in a row
-     (vkd3d-proton's wait worker with V-Sync on; DXVK up to 3.1.1 with V-Sync on): held after the driver's wait
+     (vkd3d-proton's wait worker with V-Sync on; DXVK up to 3.1.1 and 3.2 with V-Sync on): held after the driver's wait
      returns, once per present id, never past the app's timeout;
    - another thread than the presenting one polls `vkGetPastPresentationTimingEXT` once per frame, 8+ in a row,
-     and the present is not FIFO (DXVK 3.1.1+ with present timing, which the layer offers on NVIDIA: its
+     and the present is not FIFO (DXVK 3.1.1+ before 3.2 with present timing: its
      `dxvk-frame` thread, V-Sync off): held before the poll is answered, once per present, for caps of 20 fps and
      more (the app's lock around the poll is held that long). Not in FIFO: DXVK holds a lock across that poll which
-     its submit thread needs for FIFO presents (measured: 29 ms instead of 17, uneven rate).
+     its submit thread needs for FIFO presents (measured: 29 ms instead of 17, uneven rate). DXVK 3.2 takes that
+     lock for every present. The layer finds that out from the presents, not from a version (`HoldBlockProbe`,
+     `frame_limiter.hpp`): the presenting thread's last queue submit falls into a hold and its present starts within
+     1 ms after the hold's end, 8 times in a row, with no present inside a running hold in between. The poll is then
+     not held again on that device: async and back edge wait late (3), predictive delays the frame start after the
+     present (5). A game that presents only between holds is not blocked and keeps the hold;
    - Safeguards: a hold only for a swapchain planned in the last max(250 ms, 3T); the hold must pace the game:
      after the first window of 32 presents (queued frames drain in it), a window averaging under 0.9 T means the
      held thread does not pace it, and the present-side wait caps for 2 s. No backstop wait at the present while
@@ -694,8 +699,9 @@ start, after any wait of its own, to first pixel; medians):
   app's own cap 0.011-0.017 ms; on screen, run-to-run noise (0.14-0.69 ms under VRR) is larger than any difference.
 - CPU per frame (vk_truth, 1 ms of its own work): uncapped 1.05 ms, layer 1.41-1.46, MangoHud 1.57-1.63, the app's
   500 us spin 1.75-1.78.
-- Not reachable from a layer: DXVK 3.1.1+ with V-Sync on (no per-frame present wait, and the timing poll cannot be
-  held in FIFO) and vkd3d-proton with V-Sync off (its wait worker waits on a timeline semaphore, not a present).
+- Not reachable from a layer: DXVK 3.1.x with present timing and V-Sync on (no per-frame present wait, and the
+  timing poll cannot be held in FIFO), DXVK 3.2 with V-Sync off (the poll blocks every present) and
+  vkd3d-proton with V-Sync off (its wait worker waits on a timeline semaphore, not a present).
   There the layer is as good as MangoHud; the game's own cap, `DXVK_FRAME_RATE`/`VKD3D_FRAME_RATE` or Reflex are
   a frame better.
 

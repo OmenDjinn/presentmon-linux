@@ -103,7 +103,7 @@ move the old `.so` aside first instead of overwriting it** (`mv lib.so lib.so.ol
 | Display columns NA in one game | No present IDs on its presents (vkd3d-proton with V-Sync off), or Xwayland, or screens asleep | `ring_dump --info`: present_id, timing_flags; Wine Wayland; FINDINGS 1-2 |
 | GPU start one frame early | Calibration skew between GPU timestamps and present timing | GPU-timeline attribution with slack (FINDINGS 3) |
 | CPU columns odd under DXVK | They describe DXVK's presenter thread | Expected (FINDINGS 4) |
-| A cap adds a frame of latency under DXVK/vkd3d | Wait sits on the submit thread | Frame-thread holds; DXVK + V-Sync on can't be reached (FINDINGS 5-6) |
+| A cap adds a frame of latency under DXVK/vkd3d | Wait sits on the submit thread | Frame-thread holds; DXVK 3.1.x with V-Sync on and DXVK 3.2 with V-Sync off can't be reached (FINDINGS 5-6) |
 | Predictive cap: one late frame a few seconds in (DXVK), latency high at first | Its lead converges over ~6 s (DXVK's queued frame hides the slack) and drains that frame once | Expected (FINDINGS 6); `PRESENTMON_LOG=debug` logs the lead per window; judge it after convergence |
 | Cap "holds" but the game runs fast | Hold engaged on a non-pacing thread, or a backstop wait became the pacer | Steady-pattern detection, average-interval check (FINDINGS 6) |
 | Cap with frame generation shows cap / multiplier frames (the game "lags") | The driver spaces the presented frames by the Reflex interval (DLSS frame generation), and the interval was N / cap | `presentmon cap status` must say "the driver spaces the presented frames"; `FgPaceProbe`, FINDINGS 6 |
