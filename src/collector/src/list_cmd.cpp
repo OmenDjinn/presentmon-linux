@@ -7,6 +7,7 @@
 #include <pml/clock.hpp>
 #include <pml/fg_status.hpp>
 #include <pml/metrics/adapter.hpp>
+#include <pml/overlay_panels.hpp>
 #include <pml/process_info.hpp>
 
 #include <cstdio>
@@ -195,9 +196,9 @@ std::string describeOverlay(const pml::OverlayControl &o)
 		std::snprintf(scale, sizeof(scale), "auto");
 	else
 		std::snprintf(scale, sizeof(scale), "%.2f", double(o.scalePermille) / 1000.0);
-	char buf[160];
-	std::snprintf(buf, sizeof(buf), "%s, %s, scale %s, %s", o.visible ? "visible" : "hidden",
-	              o.position < 4 ? kPositions[o.position] : "?", scale,
+	char buf[320];
+	std::snprintf(buf, sizeof(buf), "%s, %s, scale %s, panels %s, %s", o.visible ? "visible" : "hidden",
+	              o.position < 4 ? kPositions[o.position] : "?", scale, pml::describeOverlayPanels(o.panels).c_str(),
 	              o.available ? "available" : "not available (PRESENTMON_OVERLAY=off or not loaded)");
 	return buf;
 }

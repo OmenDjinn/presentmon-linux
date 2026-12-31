@@ -14,7 +14,7 @@ until you know them.
 | Path | What |
 |---|---|
 | `src/layer/` | Implicit Vulkan layer: `layer.cpp` (hooks, present path, frame cap plan/holds, NV_low_latency2, AMD anti-lag), `timing_broker.*` (shares VK_EXT_present_timing and present IDs with the app), `gpu_timer.*` (GPU timestamps), `frame_limiter.*` / `frame_cap.*` (cap), `process_segment.*` (shm ring) |
-| `src/layer/overlay/` | Dear ImGui overlay: `stats.*` (rolling windows), `ui.cpp` (panels) |
+| `src/layer/overlay/` | Dear ImGui overlay: `stats.*` (rolling windows), `hw_monitor.*` (GPU/CPU/RAM readings on their own thread), `ui.cpp` (panels) |
 | `src/metrics/` | Intel's metrics code adapter (`engine`, `adapter`), `summary` (avg/percentiles/lows/GQI), `vrr` (VRR readout) |
 | `src/common/` | `protocol.hpp` (shm layout, FrameRecord, Overlay/CapControl), `shm.*`, `drm_outputs.*` |
 | `src/collector/` | `presentmon` CLI: capture (CSV), `list`, `overlay`, `cap` |

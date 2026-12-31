@@ -178,7 +178,7 @@ global shortcuts and keeps settings out of `~/.config`; `PML_GUI_APP_ID` sets th
                                          --terminate_on_proc_exit, --no_console_stats, ...
     presentmon list [--process_name N] [--process_id P]
     presentmon overlay show|hide|toggle|status [--process_name N] [--process_id P]
-                       [--position top-left|top-right|bottom-left|bottom-right] [--scale F|auto]
+                       [--position top-left|top-right|bottom-left|bottom-right] [--scale F|auto] [--panels LIST]
     presentmon cap <fps>|auto|off|status [--process_name N] [--process_id P] [--placement async|back|front|predictive]
                    [--max F] [--reflex|--no-reflex] [--compositor-gap US] [--fg auto|off|1..6]
                    [--fg-layer auto|above|below-sync|below-async]          (see "Frame cap" below)
@@ -209,15 +209,40 @@ Environment (set on the game):
 | `PRESENTMON_OVERLAY=1` / `0` / `off` | visible from the start / loaded but hidden (default) / not loaded. Only `off` leaves the swapchain exactly as the game created it; `0` still adds colour-attachment usage so the overlay can be shown later |
 | `PRESENTMON_OVERLAY_POSITION` | `top-left`, `top-right`, `bottom-left`, `bottom-right` |
 | `PRESENTMON_OVERLAY_SCALE` | float; default automatic (shorter edge/1440, clamped 0.75-3) |
+| `PRESENTMON_OVERLAY_PANELS` | what it shows, for example `+gpu,+cpu,+ram` (see "Panels" below) |
 | `PRESENTMON_OVERLAY_DUMP=<path.png>` + `_DUMP_FRAME=<n>` | write one frame with the overlay, for testing |
 | `PRESENTMON_LOG=error\|warn\|info\|debug` | layer log to stderr, prefix `[presentmon] ` |
 | `PRESENTMON_PRESENT_ID1=keep\|convert` | how a game's v1 present IDs (`VkPresentIdKHR`) reach the driver: as they are (NVIDIA's default) or as `VkPresentId2KHR` (default on Mesa, whose timing reports carry only those) |
 
-Runtime control from another terminal: `presentmon overlay toggle` (or show/hide/status, `--position`, `--scale`).
+Runtime control from another terminal: `presentmon overlay toggle` (or show/hide/status, `--position`, `--scale`,
+`--panels`), or the overlay switches on the GUI's Live page.
+
+### Panels
+
+`PRESENTMON_OVERLAY_PANELS` and `presentmon overlay show --panels` take a comma-separated list. Names alone replace the
+set (`fps,graph,gpu`); a list that starts with a sign changes it (`+gpu,+cpu,+ram`, `-swapchain`); `default`, `all` and
+`hw` (= `gpu,cpu,ram`) stand for several.
+
+| Panel | Shows |
+|---|---|
+| `fps` | frame rate on the screen (large), what the game presents, 1% and 0.1% lows; average and 99th percentile frame time, GQI |
+| `graph` | the last 3 s of frame times: presented and on screen |
+| `gpu` | **GPU** usage, core clock, temperature, power; **VRAM** used / total, memory clock |
+| `cpu` | **CPU** usage of all cores, clock of the fastest core, temperature, usage of the busiest core (`max`: near 100 % while the total is low means one thread holds the game back) |
+| `ram` | **RAM** used / total, speed. Used is `MemTotal - MemAvailable`, so files the system only caches do not count |
+| `cpu-time`, `gpu-time` | milliseconds per frame: busy, waiting, and for the GPU the latency from the frame's CPU start to its GPU start |
+| `latency` | milliseconds to the screen: from the frame's start (`total`), from its present (`present`), from the end of its GPU work (`ready`) |
+| `vrr`, `cap`, `dropped`, `swapchain` | the VRR readout (below), the frame cap while one is set, frames that never reached the screen, format and timing |
+
+`gpu`, `cpu` and `ram` are off by default. They are read twice a second on a thread of their own, only while they are
+shown, and need no root. GPU: NVIDIA through the driver's NVML (the numbers `nvidia-smi` prints), AMD through amdgpu's
+files in `/sys` (tested with made-up files only, not yet on an AMD card); Intel GPUs show NA. The memory bars turn
+amber from 95 % of the VRAM and 90 % of the RAM. A value the system does not offer shows NA. Inside Steam's
+runtime container, where Proton games run, all of them can be read.
 
 The **VRR** row works like a monitor's refresh-rate counter: the panel's refresh rate now (last 250 ms), how far it
 swings (±, last 2 s) and a verdict: stable, varying, at max, jittery, stutter, below range, unstable or no new
-frames, with the cause when it jitters (`VRR    141 Hz  ±3   stable`; `off  fixed 240 Hz` without VRR on the game's
+frames, with the cause when it jitters (`VRR  141 Hz  ±3  stable`; `off  fixed 240 Hz` without VRR on the game's
 screen). It counts panel refreshes, not frames, because that is what a monitor's counter measures: a 30 fps game on
 a 48 Hz VRR floor reads about `60 Hz  ±16  below range` on NVIDIA, where the panel is refreshed twice per frame
 (after 20.8 and 12.5 ms). The refreshes are worked out from the frames' screen times (`docs/FINDINGS.md` 7). The GUI shows the same with a bar over the

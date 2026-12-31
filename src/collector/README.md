@@ -54,7 +54,7 @@ Behaviour worth knowing:
     presentmon list [--process_name N] [--process_id P]
 
 One block per live layer-enabled process: engine, layer version, heartbeat age, overlay state
-(`visible|hidden, position, scale, available|not available`), frame cap (setting and what is in force), ring
+(`visible|hidden, position, scale, panels, available|not available`), frame cap (setting and what is in force), ring
 statistics and each swapchain (size,
 format, colour space, present mode, surface, supported/used present stages, timing flags).
 
@@ -62,6 +62,7 @@ format, colour space, present mode, surface, supported/used present stages, timi
 
     presentmon overlay show|hide|toggle|status [--process_name N] [--process_id P]
                        [--position top-left|top-right|bottom-left|bottom-right] [--scale F|auto]
+                       [--panels fps,graph,gpu|+gpu,+cpu,+ram|-vrr|default|all]
 
 Writes the `OverlayControl` area of every matching live segment (all of them without a filter) and prints
 the resulting state. `status` only reads. A process whose overlay is not loaded

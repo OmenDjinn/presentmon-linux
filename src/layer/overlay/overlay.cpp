@@ -23,6 +23,7 @@
 #include "../overlay_seam.hpp"
 
 #include "dump.hpp"
+#include "hw_monitor.hpp"
 #include "stats.hpp"
 #include "ui.hpp"
 
@@ -211,6 +212,7 @@ struct OvDevice
 	PFN_vkGetPhysicalDeviceFormatProperties getFormatProperties = nullptr;
 	std::vector<VkQueueFamilyProperties> families;
 	VkPhysicalDeviceMemoryProperties memory = {};
+	GpuId gpu;           // for the hardware panels
 	bool ok = false;
 };
 
@@ -222,6 +224,45 @@ PFN_vkVoidFunction resolve(const DeviceContext &d, const char *name)
 	if (!f && d.getInstanceProcAddr)
 		f = d.getInstanceProcAddr(d.instance, name);
 	return f;
+}
+
+// Which GPU this is, for the hardware readings: the vendor and device ids, and the PCI address where the driver tells
+// it (VK_EXT_pci_bus_info, which every Linux driver has; its struct may be asked for without enabling the extension).
+GpuId identifyGpu(const DeviceContext &d)
+{
+	GpuId id;
+	auto properties = reinterpret_cast<PFN_vkGetPhysicalDeviceProperties>(
+	    d.getInstanceProcAddr(d.instance, "vkGetPhysicalDeviceProperties"));
+	auto extensions = reinterpret_cast<PFN_vkEnumerateDeviceExtensionProperties>(
+	    d.getInstanceProcAddr(d.instance, "vkEnumerateDeviceExtensionProperties"));
+	if (!properties)
+		return id;
+	VkPhysicalDeviceProperties props = {};
+	properties(d.physicalDevice, &props);
+	id.vendorId = props.vendorID;
+	id.deviceId = props.deviceID;
+	if (!extensions || !d.instanceTable || !d.instanceTable->GetPhysicalDeviceProperties2)
+		return id;
+	uint32_t n = 0;
+	if (extensions(d.physicalDevice, nullptr, &n, nullptr) != VK_SUCCESS)
+		return id;
+	std::vector<VkExtensionProperties> list(n);
+	if (extensions(d.physicalDevice, nullptr, &n, list.data()) < 0)
+		return id;
+	list.resize(n);
+	if (std::none_of(list.begin(), list.end(), [](const VkExtensionProperties &e) {
+		    return !std::strcmp(e.extensionName, VK_EXT_PCI_BUS_INFO_EXTENSION_NAME);
+	    }))
+		return id;
+	VkPhysicalDevicePCIBusInfoPropertiesEXT pci = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PCI_BUS_INFO_PROPERTIES_EXT};
+	VkPhysicalDeviceProperties2 props2 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &pci};
+	d.instanceTable->GetPhysicalDeviceProperties2(d.physicalDevice, &props2);
+	id.hasAddress = true;
+	id.domain = pci.pciDomain;
+	id.bus = pci.pciBus;
+	id.device = pci.pciDevice;
+	id.function = pci.pciFunction;
+	return id;
 }
 
 OvDevice *deviceOf(DeviceContext &d)
@@ -339,6 +380,8 @@ struct OvSwapchain
 	uint64_t presents = 0;
 	uint64_t lastFrameNs = 0;
 	uint64_t vrrContextNs = 0;    // last time the VRR readout got the outputs' VRR state
+	HwReading hw;                 // the hardware panels' numbers
+	uint64_t hwNs = 0;            // last time they were fetched
 	bool warnedNoGraphics = false;
 };
 
@@ -362,6 +405,7 @@ void childAfterFork()
 	new (&gStats) std::unordered_map<uint64_t, std::shared_ptr<OverlayStats>>();   // the old one is leaked
 	gLiveSwapchains = 0;
 	gImguiDevice = nullptr;
+	HwMonitor::childAfterFork();
 	gForkGeneration.fetch_add(1, std::memory_order_relaxed);
 }
 
@@ -630,17 +674,11 @@ void warmUp(OvSwapchain &s, float scale)
 	{
 		ImGui::NewFrame();
 		ImGui::PushFont(s.font, px);
-		if (ImFontBaked *baked = ImGui::GetFont()->GetFontBaked(px))
-		{
-			for (const char *c = glyphWarmupText(); *c; c++)
-				baked->FindGlyph(ImWchar(*c));
-			for (unsigned g : kWarmupExtraGlyphs)
-				baked->FindGlyph(ImWchar(g));
-		}
+		bakeOverlayGlyphs(s.font, scale);
 		Snapshot empty;
 		UiParams up;
 		up.snapshot = &empty;
-		up.panels = kDefaultPanels;
+		up.panels = pml::kAllPanels;
 		up.scale = scale;
 		up.displayWidth = float(s.width);
 		up.displayHeight = float(s.height);
@@ -1149,6 +1187,7 @@ void onDeviceCreated(DeviceContext &device)
 		d->families.resize(n);
 		device.instanceTable->GetPhysicalDeviceQueueFamilyProperties(device.physicalDevice, &n, d->families.data());
 		device.instanceTable->GetPhysicalDeviceMemoryProperties(device.physicalDevice, &d->memory);
+		d->gpu = identifyGpu(device);
 	}
 	else
 	{
@@ -1471,6 +1510,11 @@ static void onPresentImpl(PresentContext &ctx)
 			s->stats->setVrrContext(
 			    vrrContextFrom(CapRuntime::get().vrrInfo(s->width, s->height, refreshNs, now), refreshNs));
 		}
+		if ((panels & pml::kHardwarePanels) && now - s->hwNs >= 250'000'000)
+		{
+			s->hwNs = now;
+			s->hw = HwMonitor::get().poll(panels & pml::kHardwarePanels, d.gpu, now);
+		}
 		s->stats->update(now);
 
 		const float scale = effectiveScale(s->control, s->width, s->height);
@@ -1484,15 +1528,19 @@ static void onPresentImpl(PresentContext &ctx)
 
 		UiParams up;
 		up.snapshot = &s->stats->snapshot();
+		up.hw = &s->hw;
 		up.panels = panels;
 		up.position = s->control.position;
 		up.scale = scale;
 		up.displayWidth = float(s->width);
 		up.displayHeight = float(s->height);
+		up.linearBlend = s->mode == ColorMode::Srgb || s->mode == ColorMode::ScRgb;
 		describe(*s, &up);
 		if (s->presents % 240 == 0 && logLevel() >= LogLevel::Debug)
 			PML_LOG(LogLevel::Debug, "overlay: swapchain %llu %s | %s", (unsigned long long)s->sc->info.serial,
 			        up.timingLine.c_str(), snapshotSummary(*up.snapshot, up.displayTiming).c_str());
+		if (s->presents % 240 == 0 && (panels & pml::kHardwarePanels) && logLevel() >= LogLevel::Debug)
+			PML_LOG(LogLevel::Debug, "overlay: hardware %s", hwSummary(s->hw).c_str());
 
 		ImGui_ImplVulkan_NewFrame();
 		ImGui::NewFrame();

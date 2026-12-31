@@ -2,6 +2,7 @@
 // Tests for the layer <-> reader contract (src/common).
 #include "pml/clock.hpp"
 #include "pml/fg_status.hpp"
+#include "pml/overlay_panels.hpp"
 #include "pml/process_info.hpp"
 #include "pml/shm.hpp"
 
@@ -1464,4 +1465,63 @@ TEST(HeaderString, StopsAtTheFieldSize)
 	EXPECT_EQ(headerString(field), "AAA");
 	field[0] = '\0';
 	EXPECT_EQ(headerString(field), "");
+}
+
+// ---- overlay panel lists ---------------------------------------------------------------------------
+
+namespace {
+
+uint32_t parsed(const char *text, uint32_t current = 0)
+{
+	uint32_t panels = 0xdead;
+	std::string error;
+	EXPECT_TRUE(parseOverlayPanels(text, current, &panels, &error)) << text << ": " << error;
+	return panels;
+}
+
+} // namespace
+
+TEST(OverlayPanels, PlainListsReplaceAndSignsChange)
+{
+	EXPECT_EQ(parsed("fps,graph"), uint32_t(kPanelFps | kPanelFrameTimeGraph));
+	EXPECT_EQ(parsed(" FPS , Gpu "), uint32_t(kPanelFps | kPanelGpuHw));
+	EXPECT_EQ(parsed("gpu-time"), uint32_t(kPanelGpu)) << "the GPU's share of the frame, not the sensors";
+	EXPECT_EQ(parsed("+gpu"), kDefaultPanels | kPanelGpuHw) << "no set yet: the default one";
+	EXPECT_EQ(parsed("+gpu", kPanelFps), uint32_t(kPanelFps | kPanelGpuHw));
+	EXPECT_EQ(parsed("-vrr,+ram"), (kDefaultPanels & ~kPanelVrr) | kPanelRam);
+	EXPECT_EQ(parsed("default,-swapchain", kPanelRam), kDefaultPanels & ~kPanelSwapchain) << "a plain name first: replaces";
+	EXPECT_EQ(parsed("hw"), kHardwarePanels);
+	EXPECT_EQ(parsed("all"), kAllPanels);
+	// The default set is stored as 0, so that a layer with a newer default shows its own.
+	EXPECT_EQ(parsed("default"), 0u);
+	EXPECT_EQ(parsed("-gpu,-cpu,-ram", kAllPanels), 0u);
+	// The removed score's bit does not come back out of an old control block.
+	EXPECT_EQ(parsed("+gpu", kPanelFps | 1u << 9), uint32_t(kPanelFps | kPanelGpuHw));
+}
+
+TEST(OverlayPanels, RejectsWhatItCannotShow)
+{
+	uint32_t panels = 7;
+	std::string error;
+	for (const char *bad : {"", "fps,", "vram", "+", "fps gpu", "-default", "-all", "0x3"})
+		EXPECT_FALSE(parseOverlayPanels(bad, 0, &panels, &error)) << bad;
+	EXPECT_EQ(panels, 7u) << "untouched";
+	EXPECT_FALSE(parseOverlayPanels("-fps", kPanelFps, &panels, nullptr));
+}
+
+TEST(OverlayPanels, DescriptionReadsBack)
+{
+	EXPECT_EQ(describeOverlayPanels(0), "default");
+	EXPECT_EQ(describeOverlayPanels(kDefaultPanels), "default");
+	EXPECT_EQ(describeOverlayPanels(kDefaultPanels | kPanelGpuHw | kPanelRam), "default,+gpu,+ram");
+	EXPECT_EQ(describeOverlayPanels(kPanelFps | kPanelCpuHw), "fps,cpu");
+	for (uint32_t set = 1; set < 1u << 13; set++)
+	{
+		if (set & ~kAllPanels)
+			continue;
+		uint32_t back = 0;
+		std::string error;
+		ASSERT_TRUE(parseOverlayPanels(describeOverlayPanels(set), kPanelCap, &back, &error)) << set << error;
+		ASSERT_EQ(back ? back : kDefaultPanels, set) << describeOverlayPanels(set);
+	}
 }

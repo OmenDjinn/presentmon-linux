@@ -5,12 +5,14 @@ add_library(pml_common STATIC
 	shm.cpp
 	process_info.cpp
 	drm_outputs.cpp
+	overlay_panels.cpp
 	include/pml/protocol.hpp
 	include/pml/fg_status.hpp
 	include/pml/shm.hpp
 	include/pml/clock.hpp
 	include/pml/process_info.hpp
-	include/pml/drm_outputs.hpp)
+	include/pml/drm_outputs.hpp
+	include/pml/overlay_panels.hpp)
 target_include_directories(pml_common PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_compile_options(pml_common PRIVATE ${PML_WARNINGS})
 target_link_libraries(pml_common PUBLIC Threads::Threads ${CMAKE_DL_LIBS})

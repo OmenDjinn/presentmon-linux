@@ -3,7 +3,8 @@
 #
 # Targets
 #   pml_imgui          Dear ImGui core + Vulkan backend (no prototypes: loaded through the layer's dispatch)
-#   pml_overlay_core   rolling statistics on top of pml_metrics, dump-file encoders (no Vulkan calls, no ImGui)
+#   pml_overlay_core   rolling statistics on top of pml_metrics, hardware readings, dump-file encoders (no Vulkan
+#                      calls, no ImGui)
 #   pml_overlay        seam implementation + ImGui layout (what the layer links)
 #   pml_overlay_tests  unit tests (stats, encoders, headless UI)
 #   overlay_ctl        writes OverlayControl into a process's segment (test helper for the future CLI)
@@ -16,13 +17,13 @@ set(PML_OVERLAY_GEN_DIR ${CMAKE_CURRENT_BINARY_DIR}/gen)
 file(MAKE_DIRECTORY ${PML_OVERLAY_GEN_DIR})
 
 # --- generated headers: font bytes and the four colour-mode fragment shaders ------------------
-set(PML_OVERLAY_FONT ${PML_IMGUI_DIR}/misc/fonts/Cousine-Regular.ttf)
+set(PML_OVERLAY_FONT ${PML_IMGUI_DIR}/misc/fonts/Roboto-Medium.ttf)
 add_custom_command(
 	OUTPUT ${PML_OVERLAY_GEN_DIR}/ov_font.h
 	COMMAND ${CMAKE_COMMAND} -DIN=${PML_OVERLAY_FONT} -DOUT=${PML_OVERLAY_GEN_DIR}/ov_font.h -DNAME=ov_font
 	        -P ${CMAKE_CURRENT_SOURCE_DIR}/embed.cmake
 	DEPENDS ${PML_OVERLAY_FONT} ${CMAKE_CURRENT_SOURCE_DIR}/embed.cmake
-	COMMENT "embedding Cousine-Regular.ttf"
+	COMMENT "embedding Roboto-Medium.ttf"
 	VERBATIM)
 set(PML_OVERLAY_GENERATED ${PML_OVERLAY_GEN_DIR}/ov_font.h)
 foreach(mode 0 1 2 3)
@@ -54,12 +55,12 @@ target_link_libraries(pml_imgui PUBLIC pml_vulkan_headers)
 set_target_properties(pml_imgui PROPERTIES POSITION_INDEPENDENT_CODE ON)
 
 # --- statistics and dump encoders --------------------------------------------------------------
-add_library(pml_overlay_core STATIC stats.cpp dump.cpp stats.hpp dump.hpp)
+add_library(pml_overlay_core STATIC stats.cpp dump.cpp hw_monitor.cpp stats.hpp dump.hpp hw_monitor.hpp)
 target_include_directories(pml_overlay_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_include_directories(pml_overlay_core SYSTEM PRIVATE ${PML_PYROFLING_DIR}/Granite/third_party/stb)
 target_compile_options(pml_overlay_core PRIVATE ${PML_WARNINGS} -fvisibility=hidden -fvisibility-inlines-hidden)
 target_compile_definitions(pml_overlay_core PUBLIC VK_NO_PROTOTYPES)
-target_link_libraries(pml_overlay_core PUBLIC pml_metrics pml_common pml_vulkan_headers)
+target_link_libraries(pml_overlay_core PUBLIC pml_metrics pml_common pml_vulkan_headers Threads::Threads ${CMAKE_DL_LIBS})
 
 # --- the overlay proper ------------------------------------------------------------------------
 add_library(pml_overlay STATIC overlay.cpp ui.cpp ui.hpp ${PML_OVERLAY_GENERATED})
@@ -71,6 +72,7 @@ if(PML_BUILD_TESTS)
 	add_executable(pml_overlay_tests tests/overlay_tests.cpp ui.cpp)
 	target_link_libraries(pml_overlay_tests PRIVATE pml_overlay_core pml_imgui GTest::gtest_main)
 	target_compile_options(pml_overlay_tests PRIVATE ${PML_WARNINGS})
+	target_compile_definitions(pml_overlay_tests PRIVATE PML_OVERLAY_FONT="${PML_OVERLAY_FONT}")
 	add_test(NAME pml_overlay_tests COMMAND pml_overlay_tests)
 
 	add_executable(pml_overlay_ctl tests/overlay_ctl.cpp)

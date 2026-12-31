@@ -85,6 +85,7 @@ def env_for(layer=True, **kw):
     if layer:
         e["VK_ADD_IMPLICIT_LAYER_PATH"] = os.path.join(BUILD, "layer")
         e["PRESENTMON_LAYER"] = "1"
+        e["PRESENTMON_OVERLAY"] = "1"   # hidden unless asked for
     for k, v in kw.items():
         e[k] = str(v)
     return e
@@ -182,7 +183,9 @@ def t_present_modes():
         path = os.path.join(DUMPS, f"mode_{mode}.png")
         for f in glob.glob(path + "*"):
             os.remove(f)
-        e = env_for(PRESENTMON_OVERLAY_DUMP=path, PRESENTMON_OVERLAY_DUMP_FRAME=200, PRESENTMON_LOG="warn", PRESENTMON_OVERLAY_SCALE=2)
+        # Late enough for the first statistics (after 0.25 s): the values are white, "NA" is grey.
+        e = env_for(PRESENTMON_OVERLAY_DUMP=path, PRESENTMON_OVERLAY_DUMP_FRAME=max(200, fps * 4 // 5), PRESENTMON_LOG="warn",
+                    PRESENTMON_OVERLAY_SCALE=2)
         rc, out = run_truth(["--seconds", "3", "--size", "1280x720", "--fps", str(fps), "--present-mode", mode,
                              "--app-timing", "--app-present-id"], e)
         anomalies = [l for l in out.splitlines() if "present-timing anomalies" in l]
@@ -249,6 +252,74 @@ def t_off():
     sent = int(u.split(" ")[0], 16) if u else 0
     app = int(u.split("(app ")[1].rstrip(")"), 16) if u else 0
     check(sw and sent == (app | 0x10), f"on without dump: usage 0x{app:x} -> 0x{sent:x} (no TRANSFER_SRC)")
+
+
+def nvidia_smi():
+    """The driver's own tool's numbers for the only NVIDIA GPU, {} without one."""
+    keys = ("clocks.gr", "clocks.mem", "temperature.gpu", "power.draw", "memory.used", "memory.total")
+    try:
+        p = subprocess.run(["nvidia-smi", "--query-gpu=" + ",".join(keys), "--format=csv,noheader,nounits"],
+                           capture_output=True, text=True, timeout=10)
+        rows = [l for l in p.stdout.splitlines() if l.strip()]
+        return dict(zip(keys, (float(v) for v in rows[0].split(",")))) if p.returncode == 0 and len(rows) == 1 else {}
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return {}
+
+
+def threads_of(pid):
+    out = []
+    for t in glob.glob(f"/proc/{pid}/task/*/comm"):
+        try:
+            out.append(open(t).read().strip())
+        except OSError:
+            pass
+    return out
+
+
+def t_hardware():
+    print("hardware panels (GPU, CPU, RAM)")
+    path = os.path.join(DUMPS, "hardware.png")
+    log = os.path.join(DUMPS, "hardware.log")
+    e = env_for(PRESENTMON_OVERLAY_PANELS="+gpu,+cpu,+ram", PRESENTMON_LOG="debug", PRESENTMON_OVERLAY_DUMP=path,
+                PRESENTMON_OVERLAY_DUMP_FRAME=400)
+    with open(log, "w") as f:
+        p = subprocess.Popen([TRUTH, "--seconds", "9", "--size", "1280x720", "--fps", "120"], env=e, stdout=f, stderr=f)
+    try:
+        wait_segment(p.pid)
+        time.sleep(4.0)
+        smi = nvidia_smi()
+        check("pml-hwmon" in threads_of(p.pid), "the monitor thread runs while a hardware panel is shown")
+        ctl(p.pid, "panels", "default")
+        time.sleep(1.0)
+        rc = p.wait(timeout=30)
+    finally:
+        if p.poll() is None:
+            p.kill()
+    check(rc == 0, f"vk_truth rc=0 with the hardware panels (rc={rc})")
+    lines = [l for l in open(log).read().splitlines() if "overlay: hardware" in l]
+    check(lines, "hardware summary logged")
+    if not lines:
+        return
+    print("     ", lines[-1].split("overlay: ")[1])
+    v = dict(t.split("=") for t in lines[-1].split("hardware ")[1].split())
+    mem = dict(l.split(":") for l in open("/proc/meminfo").read().splitlines())
+    check(float(v["ram_total_mib"]) == round(int(mem["MemTotal"].split()[0]) / 1024), "RAM total is /proc/meminfo's")
+    for key, lo, hi in (("cpu_usage_pct", 0, 100), ("cpu_busiest_pct", 0, 100), ("ram_used_mib", 100, 1e7)):
+        check(v[key] != "NA" and lo <= float(v[key]) <= hi, f"{key}={v[key]}")
+    if smi:
+        # Moving values: near what nvidia-smi says at about the same time.
+        for key, ref, tol in (("gpu_mhz", smi["clocks.gr"], 400), ("vram_mhz", smi["clocks.mem"], 50),
+                              ("gpu_temp_c", smi["temperature.gpu"], 4), ("gpu_power_w", smi["power.draw"], 40),
+                              ("vram_used_mib", smi["memory.used"], 400), ("vram_total_mib", smi["memory.total"], 1)):
+            check(v[key] != "NA" and abs(float(v[key]) - ref) <= tol, f"{key}={v[key]}, nvidia-smi says {ref:g}")
+    # Without a hardware panel nothing of it exists in the game.
+    p = spawn_truth(["--seconds", "3", "--size", "640x360", "--fps", "60"], env_for())
+    wait_segment(p.pid)
+    time.sleep(1.5)
+    names = threads_of(p.pid)
+    maps = open(f"/proc/{p.pid}/maps").read()
+    p.communicate(timeout=30)
+    check(names and "pml-hwmon" not in names and "libnvidia-ml" not in maps, "default panels: no monitor thread, NVML not loaded")
 
 
 def spawn_truth(extra, env):
@@ -382,6 +453,7 @@ def bench():
         "overlay hidden (PRESENTMON_OVERLAY=0)": env_for(PRESENTMON_OVERLAY="0"),
         "overlay off (PRESENTMON_OVERLAY=off)": env_for(PRESENTMON_OVERLAY="off"),
         "overlay visible": env_for(),
+        "overlay with GPU, CPU and RAM panels": env_for(PRESENTMON_OVERLAY_PANELS="+hw"),
     }
     overhead_cpu("2560x1440 @240 fps", ["--size", "2560x1440"])
     for size in ("1280x720", "2560x1440"):
@@ -401,7 +473,7 @@ def bench():
             print(f"    {name:42s} avg frame {m*1000:8.1f} us  ({1000/m:8.0f} fps)  delta vs layer off {(m-base)*1000:+8.1f} us   runs {[round(x*1000,1) for x in v]}")
 
 
-tests = [t_formats, t_present_modes, t_xwayland, t_off, t_toggle, t_resize, t_overhead_cpu]
+tests = [t_formats, t_present_modes, t_xwayland, t_off, t_toggle, t_hardware, t_resize, t_overhead_cpu]
 for t in tests:
     if args.only and args.only not in t.__name__:
         continue

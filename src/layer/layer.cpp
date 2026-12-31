@@ -22,6 +22,7 @@
 
 #include "pml/clock.hpp"
 #include "pml/fg_status.hpp"
+#include "pml/overlay_panels.hpp"
 #include "pml/process_info.hpp"
 #include "pml/shm.hpp"
 
@@ -309,6 +310,12 @@ pml::OverlayControl initialOverlayControl()
 		double value = std::atof(scale);
 		if (value > 0.0 && value < 64.0)
 			c.scalePermille = uint32_t(value * 1000.0 + 0.5);
+	}
+	if (const char *panels = std::getenv("PRESENTMON_OVERLAY_PANELS"); panels && *panels)
+	{
+		std::string error;
+		if (!pml::parseOverlayPanels(panels, 0, &c.panels, &error))
+			PML_LOG(LogLevel::Warn, "PRESENTMON_OVERLAY_PANELS=%s ignored: %s", panels, error.c_str());
 	}
 	return c;
 }

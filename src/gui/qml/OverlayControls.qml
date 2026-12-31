@@ -19,17 +19,21 @@ ColumnLayout {
     property int panels: 0          // pml::OverlayPanel bits, 0 = default set
 
     // pml::OverlayPanel bits (src/common/include/pml/protocol.hpp) and the default set the layer
-    // uses for panels == 0 (kDefaultPanels in src/layer/overlay/ui.hpp: all of them).
+    // uses for panels == 0 (kDefaultPanels in src/common/include/pml/overlay_panels.hpp: all but the
+    // hardware readings, which cost a sensor read twice a second).
     readonly property var panelList: [
         { bit: 1, label: "Frame rate and lows" },
         { bit: 2, label: "Frame time graph" },
-        { bit: 4, label: "CPU" },
-        { bit: 8, label: "GPU" },
+        { bit: 1024, label: "GPU: usage, clocks, temperature, VRAM" },
+        { bit: 2048, label: "CPU: usage, clock, temperature" },
+        { bit: 4096, label: "RAM: usage, speed" },
+        { bit: 4, label: "CPU time per frame" },
+        { bit: 8, label: "GPU time per frame" },
         { bit: 16, label: "Latency" },
-        { bit: 32, label: "Swapchain" },
-        { bit: 64, label: "Dropped frames" },
         { bit: 128, label: "VRR refresh rate" },
-        { bit: 256, label: "Frame cap" }
+        { bit: 256, label: "Frame cap" },
+        { bit: 64, label: "Dropped frames" },
+        { bit: 32, label: "Swapchain" }
     ]
     readonly property int defaultPanels: 1 | 2 | 4 | 8 | 16 | 32 | 64 | 128 | 256
     readonly property int effectivePanels: panels === 0 ? defaultPanels : panels

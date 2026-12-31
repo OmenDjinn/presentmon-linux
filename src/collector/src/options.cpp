@@ -293,7 +293,7 @@ usage: presentmon [capture] [options]       capture frame metrics from layer-ena
        presentmon list [--process_name N] [--process_id P]
        presentmon overlay show|hide|toggle|status [--process_name N] [--process_id P]
                                                   [--position top-left|top-right|bottom-left|bottom-right]
-                                                  [--scale F|auto]
+                                                  [--scale F|auto] [--panels LIST]
        presentmon cap <fps>|auto|off|status [--process_name N] [--process_id P]
                                             [--placement async|back|front|predictive] [--max F]
                                             [--reflex|--no-reflex] [--compositor-gap US]

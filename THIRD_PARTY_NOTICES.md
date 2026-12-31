@@ -27,8 +27,13 @@ its full license text there; parts of them are compiled into the binaries.
 
 - https://github.com/ocornut/imgui, `third_party/imgui`, MIT License, Copyright (c) 2014-2026 Omar Cornut.
 - It draws the in-game overlay and is compiled unmodified.
-- The font Cousine (Steve Matteson, Copyright (c) 2010 Google Corporation, SIL Open Font License 1.1) is embedded
-  in the overlay from imgui's `misc/fonts`.
+- The font Roboto Medium (Christian Robertson, Copyright 2011 Google Inc., Apache License 2.0,
+  `src/layer/overlay/LICENSE-Roboto.txt`) is embedded unmodified in the overlay from imgui's `misc/fonts`.
+
+## MangoHud
+
+- https://github.com/flightlessmango/MangoHud, MIT License. No code of it is used; it showed which driver interfaces to
+  read for the overlay's hardware panels.
 
 ## Others
 

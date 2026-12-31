@@ -1,19 +1,30 @@
 // SPDX-License-Identifier: MIT
 // Unit tests for the overlay's CPU-side parts: rolling statistics (through the real metrics
-// engine), dump encoders, and the ImGui layout run headless.
+// engine), hardware readings (from a made-up /proc and /sys), dump encoders, and the ImGui layout run headless.
 #include "dump.hpp"
+#include "hw_monitor.hpp"
 #include "stats.hpp"
 #include "ui.hpp"
+
+#include <pml/clock.hpp>
 
 #include <imgui.h>
 #include <vulkan/vulkan.h>
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <string>
+#include <sys/wait.h>
+#include <thread>
+#include <unistd.h>
 
 using namespace pml::layer::overlay;
 
@@ -379,27 +390,100 @@ protected:
 		io.DisplaySize = ImVec2(1280, 720);
 		io.DeltaTime = 1.0f / 60.0f;
 		io.BackendFlags |= ImGuiBackendFlags_RendererHasTextures | ImGuiBackendFlags_RendererHasVtxOffset;
-		io.Fonts->AddFontDefaultBitmap();
+		font_ = io.Fonts->AddFontFromFileTTF(PML_OVERLAY_FONT);   // the one the layer embeds
 	}
 	void TearDown() override { ImGui::DestroyContext(ctx_); }
 
 	// Returns the number of vertices drawn.
-	int drawFrame(const UiParams &p)
+	int drawFrame(const UiParams &p, bool bake = true)
 	{
 		int vtx = 0;
 		for (int i = 0; i < 3; i++)
 		{
 			ImGui::NewFrame();
+			ImGui::PushFont(font_, kBaseFontPx * p.scale);
+			if (bake)
+				bakeOverlayGlyphs(font_, p.scale);
 			drawOverlayUi(p);
+			ImGui::PopFont();
 			ImGui::Render();
 			vtx = ImGui::GetDrawData()->TotalVtxCount;
 			for (ImTextureData *tex : ImGui::GetPlatformIO().Textures)
 				if (tex->Status == ImTextureStatus_WantCreate || tex->Status == ImTextureStatus_WantUpdates)
+				{
+					uploads++;
 					tex->SetStatus(ImTextureStatus_OK);   // no renderer to upload to
+				}
 		}
 		return vtx;
 	}
+	// The rectangle everything of the last frame was drawn in.
+	static ImVec4 bounds()
+	{
+		ImVec4 b(1e9f, 1e9f, -1e9f, -1e9f);
+		for (const ImDrawList *l : ImGui::GetDrawData()->CmdLists)
+			for (const ImDrawVert &v : l->VtxBuffer)
+			{
+				b.x = std::min(b.x, v.pos.x);
+				b.y = std::min(b.y, v.pos.y);
+				b.z = std::max(b.z, v.pos.x);
+				b.w = std::max(b.w, v.pos.y);
+			}
+		return b;
+	}
+	int uploads = 0;   // atlas creations and updates a renderer would have had to do
 	ImGuiContext *ctx_ = nullptr;
+	ImFont *font_ = nullptr;
+};
+
+// Everything the overlay can show at once, with values as wide as they get.
+struct WidestOverlay
+{
+	Snapshot s;
+	HwReading hw;
+	UiParams p;
+
+	WidestOverlay()
+	{
+		s.valid = s.hasDisplayInfo = true;
+		s.presentFps = 18888.8;
+		s.displayFps = 1888.0;
+		s.low1Fps = s.low01Fps = 8888.8;
+		s.avgMs = s.p99Ms = 888.8;
+		s.gqi = 888.88;
+		s.cpuBusyMs = s.cpuWaitMs = s.gpuBusyMs = s.gpuWaitMs = s.gpuLatencyMs = 88.88;
+		s.displayLatencyMs = s.untilDisplayedMs = s.readyToScreenMs = 88.88;
+		s.droppedPct = 88.8;
+		s.droppedCount = s.displayKnownCount = 88888;
+		s.vrr.state = pml::metrics::VrrState::Active;
+		s.vrr.stability = pml::metrics::VrrStability::NoFrames;
+		s.vrr.cause = pml::metrics::VrrCause::Floor;
+		s.vrr.hz = 888;
+		s.vrr.swingHz = 888;
+		s.graphCount = kGraphPoints;
+		s.graphMaxMs = 200;
+		for (int i = 0; i < kGraphPoints; i++)
+			s.graphPresent[i] = s.graphDisplay[i] = float(i % 200);
+		hw.gpuUsagePct = hw.cpuUsagePct = hw.cpuBusiestPct = 100;
+		hw.gpuClockMhz = hw.cpuClockMhz = 8888;
+		hw.gpuTempC = hw.cpuTempC = 100;
+		hw.gpuPowerW = 888;
+		hw.vramUsedBytes = hw.vramTotalBytes = 88.8 * 1024 * 1024 * 1024;
+		hw.ramUsedBytes = hw.ramTotalBytes = 888.0 * 1024 * 1024 * 1024;
+		hw.vramClockMhz = 28888;
+		hw.ramSpeedMts = 8888;
+		p.snapshot = &s;
+		p.hw = &hw;
+		p.panels = pml::kAllPanels;
+		p.displayWidth = 3840;
+		p.displayHeight = 2160;
+		p.runtimeLine = "VKD3D-Proton  FIFO_LATEST_READY  3840x2160";
+		p.formatLine = "R16G16B16A16_SFLOAT  HDR10 PQ";
+		p.timingLine = "timing: pixel-visible + queue-end";
+		p.capShown = true;
+		p.capValue = "138.88 fps";
+		p.capDetail = "wait 88.88 ms (predictive, frame thread), auto, fg: cap not applied";
+	}
 };
 
 TEST_F(UiTest, DrawsForEveryPanelMaskAndPosition)
@@ -410,7 +494,8 @@ TEST_F(UiTest, DrawsForEveryPanelMaskAndPosition)
 	stats.update(kT0 + 301 * 4'166'667ull);
 	for (uint32_t pos = 0; pos < 4; pos++)
 		for (uint32_t mask : {kDefaultPanels, uint32_t(pml::kPanelFps), uint32_t(pml::kPanelFrameTimeGraph),
-		                      uint32_t(pml::kPanelCpu | pml::kPanelGpu), uint32_t(pml::kPanelSwapchain | pml::kPanelDropped)})
+		                      uint32_t(pml::kPanelCpu | pml::kPanelGpu), uint32_t(pml::kPanelSwapchain | pml::kPanelDropped),
+		                      uint32_t(pml::kPanelGpuHw), uint32_t(pml::kPanelCpuHw), uint32_t(pml::kPanelRam), pml::kAllPanels})
 		{
 			UiParams p;
 			p.snapshot = &stats.snapshot();
@@ -438,6 +523,60 @@ TEST_F(UiTest, EmptySnapshotStillDraws)
 	EXPECT_GT(drawFrame(p), 0);
 }
 
+TEST_F(UiTest, NothingLeavesThePanel)
+{
+	WidestOverlay w;
+	ImGui::GetIO().DisplaySize = ImVec2(w.p.displayWidth, w.p.displayHeight);
+	for (float scale : {0.5f, 0.75f, 1.0f, 1.5f, 3.0f})
+		for (bool timing : {true, false})
+		{
+			w.p.scale = scale;
+			w.p.displayTiming = timing;
+			ASSERT_GT(drawFrame(w.p), 1000);
+			const ImVec4 all = bounds();   // the background is the largest thing drawn
+			EXPECT_NEAR(all.z - all.x, 392.0f * scale, 2.0f) << "width at scale " << scale << ", timing " << timing;
+			// The contents end where the padding begins.
+			const ImDrawList *l = ImGui::GetDrawData()->CmdLists[0];
+			float right = 0, bottom = 0;
+			for (int i = 0; i < l->VtxBuffer.Size; i++)
+				if (l->VtxBuffer[i].col != l->VtxBuffer[0].col && l->VtxBuffer[i].col >> IM_COL32_A_SHIFT)   // (fringe: alpha 0)
+				{
+					right = std::max(right, l->VtxBuffer[i].pos.x);
+					bottom = std::max(bottom, l->VtxBuffer[i].pos.y);
+				}
+			EXPECT_LE(right, all.z - 12.0f * scale + 2.0f) << "scale " << scale << ", timing " << timing;
+			EXPECT_LE(bottom, all.w - 10.0f * scale + 2.0f) << "scale " << scale << ", timing " << timing;
+		}
+}
+
+// A glyph baked in the middle of a run makes the backend upload the atlas between two frames of the game.
+TEST_F(UiTest, WarmUpCoversEveryGlyph)
+{
+	WidestOverlay w;
+	for (float scale : {0.75f, 1.0f, 1.35f})
+	{
+		Snapshot empty;
+		UiParams up;
+		up.snapshot = &empty;
+		up.panels = pml::kAllPanels;
+		up.scale = w.p.scale = scale;
+		up.displayWidth = up.displayHeight = 2000;
+		drawFrame(up);
+		const int before = uploads;
+		drawFrame(w.p, false);
+		w.p.displayTiming = false;
+		w.s.idle = true;
+		w.s.displayFps = w.s.presentFps = 59.9;
+		w.s.vrr.state = pml::metrics::VrrState::Off;
+		w.s.vrr.refreshHz = 239.99;
+		drawFrame(w.p, false);
+		w.p.displayTiming = true;
+		drawFrame(w.p, false);
+		EXPECT_EQ(uploads, before) << "scale " << scale;
+		w = WidestOverlay();
+	}
+}
+
 TEST(Ui, AutoScaleFollowsTheShorterEdge)
 {
 	EXPECT_FLOAT_EQ(autoOverlayScale(2560, 1440), 1.0f);
@@ -455,4 +594,187 @@ TEST(Ui, ApplicationTextIsReducedToPrintableAscii)
 	EXPECT_EQ(asciiOnly(""), "");
 	for (const char *c = glyphWarmupText(); *c; c++)
 		EXPECT_EQ(asciiOnly(std::string(1, *c)), std::string(1, *c)) << "every warmed-up glyph survives";
+}
+
+// ---- hardware readings -----------------------------------------------------------------------------
+
+// A made-up /proc, /sys and /run.
+class HwTest : public ::testing::Test
+{
+protected:
+	void SetUp() override
+	{
+		std::string t = std::string(::testing::TempDir()) + "pml_hw_XXXXXX";
+		ASSERT_NE(::mkdtemp(t.data()), nullptr);
+		root = t;
+	}
+	void TearDown() override { std::filesystem::remove_all(root); }
+	void write(const std::string &path, const std::string &text)
+	{
+		const std::filesystem::path p = root + path;
+		std::filesystem::create_directories(p.parent_path());
+		std::ofstream(p) << text;
+	}
+	std::string root;
+};
+
+TEST_F(HwTest, CpuUsageIsTheTimeBetweenTwoReadings)
+{
+	//                     user nice system idle iowait irq softirq steal guest guest_nice
+	write("/proc/stat", "cpu  1000 0 1000 8000 1000 0 0 0 500 0\ncpu0 500 0 500 4000 500 0 0 0 0 0\n"
+	                    "cpu2 500 0 500 4000 500 0 0 0 0 0\nintr 12345 1 2 3\nctxt 99\n");
+	write("/sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq", "3600000\n");
+	write("/sys/devices/system/cpu/cpu2/cpufreq/scaling_cur_freq", "5225000\n");
+	CpuReader cpu(root);
+	HwReading a;
+	cpu.read(&a);
+	EXPECT_TRUE(isNA(a.cpuUsagePct)) << "one reading says nothing about usage";
+	EXPECT_TRUE(isNA(a.cpuBusiestPct));
+	EXPECT_DOUBLE_EQ(a.cpuClockMhz, 5225) << "the fastest core";
+	EXPECT_TRUE(isNA(a.cpuTempC)) << "no sensor";
+
+	// 200 ticks per core: cpu0 fully busy, cpu2 a tenth; waiting for a disk is idle time.
+	write("/proc/stat", "cpu  1200 0 1020 8080 1100 0 0 0 900 0\ncpu0 700 0 500 4000 500 0 0 0 0 0\n"
+	                    "cpu2 500 0 520 4080 600 0 0 0 0 0\nintr 12345 1 2 3\n");
+	HwReading b;
+	cpu.read(&b);
+	EXPECT_DOUBLE_EQ(b.cpuUsagePct, 55);
+	EXPECT_DOUBLE_EQ(b.cpuBusiestPct, 100);
+
+	// A core that went offline is left out, one that came back starts over.
+	write("/proc/stat", "cpu  1300 0 1020 8080 1100 0 0 0 0 0\ncpu1 700 0 500 4000 500 0 0 0 0 0\n");
+	HwReading c;
+	cpu.read(&c);
+	EXPECT_DOUBLE_EQ(c.cpuUsagePct, 100);
+	EXPECT_TRUE(isNA(c.cpuBusiestPct));
+}
+
+TEST_F(HwTest, CpuTemperatureIsThePackages)
+{
+	write("/proc/stat", "cpu  1 0 0 1 0 0 0 0\n");
+	write("/sys/class/hwmon/hwmon0/name", "nvme\n");
+	write("/sys/class/hwmon/hwmon0/temp1_input", "41000\n");
+	write("/sys/class/hwmon/hwmon3/name", "k10temp\n");
+	write("/sys/class/hwmon/hwmon3/temp1_label", "Tctl\n");
+	write("/sys/class/hwmon/hwmon3/temp1_input", "90000\n");
+	write("/sys/class/hwmon/hwmon3/temp2_label", "Tdie\n");
+	write("/sys/class/hwmon/hwmon3/temp2_input", "63250\n");
+	HwReading r;
+	CpuReader(root).read(&r);
+	EXPECT_DOUBLE_EQ(r.cpuTempC, 63.25) << "Tctl has a fan offset where Tdie exists";
+	std::filesystem::remove(root + "/sys/class/hwmon/hwmon3/temp2_label");
+	CpuReader(root).read(&r);
+	EXPECT_DOUBLE_EQ(r.cpuTempC, 90);
+}
+
+TEST_F(HwTest, RamIsWhatProgramsCannotGet)
+{
+	write("/proc/meminfo", "MemTotal:       32447500 kB\nMemFree:          265640 kB\nMemAvailable:   17474892 kB\n");
+	write("/run/udev/data/+dmi:id", "I:1\nE:MEMORY_DEVICE_0_TYPE=Unknown\nE:MEMORY_DEVICE_1_SPEED_MTS=8000\n"
+	                                "E:MEMORY_DEVICE_1_CONFIGURED_SPEED_MTS=6000\nE:MEMORY_DEVICE_3_CONFIGURED_SPEED_MTS=6000\n");
+	HwReading r;
+	RamReader(root).read(&r);
+	EXPECT_DOUBLE_EQ(r.ramTotalBytes, 32447500.0 * 1024);
+	EXPECT_DOUBLE_EQ(r.ramUsedBytes, (32447500.0 - 17474892.0) * 1024);
+	EXPECT_DOUBLE_EQ(r.ramSpeedMts, 6000) << "what they run at, not what they could";
+	std::filesystem::remove(root + "/run/udev/data/+dmi:id");
+	HwReading q;
+	RamReader(root).read(&q);
+	EXPECT_TRUE(isNA(q.ramSpeedMts));
+}
+
+TEST_F(HwTest, AmdGpuFromSysfs)
+{
+	const std::string dev = "/sys/bus/pci/devices/0000:0b:00.0";
+	write(dev + "/vendor", "0x1002\n");
+	write(dev + "/device", "0x744c\n");
+	write(dev + "/gpu_busy_percent", "97\n");
+	write(dev + "/mem_info_vram_used", "8589934592\n");
+	write(dev + "/mem_info_vram_total", "25753026560\n");
+	write(dev + "/hwmon/hwmon5/name", "amdgpu\n");
+	write(dev + "/hwmon/hwmon5/freq1_label", "sclk\n");
+	write(dev + "/hwmon/hwmon5/freq1_input", "2482000000\n");
+	write(dev + "/hwmon/hwmon5/freq2_label", "mclk\n");
+	write(dev + "/hwmon/hwmon5/freq2_input", "1249000000\n");
+	write(dev + "/hwmon/hwmon5/temp1_input", "58000\n");
+	write(dev + "/hwmon/hwmon5/power1_average", "301000000\n");
+	GpuId id;
+	id.vendorId = kVendorAmd;
+	id.deviceId = 0x744c;
+	id.hasAddress = true;
+	id.bus = 0x0b;
+	EXPECT_EQ(id.address(), "0000:0b:00.0");
+	auto check = [&](const GpuId &g) {
+		auto gpu = GpuReader::create(g, root);
+		ASSERT_TRUE(gpu);
+		HwReading r;
+		gpu->read(&r);
+		EXPECT_DOUBLE_EQ(r.gpuUsagePct, 97);
+		EXPECT_NEAR(r.gpuClockMhz, 2482, 1e-6);
+		EXPECT_NEAR(r.vramClockMhz, 1249, 1e-6);
+		EXPECT_NEAR(r.gpuTempC, 58, 1e-9);
+		EXPECT_NEAR(r.gpuPowerW, 301, 1e-6);
+		EXPECT_DOUBLE_EQ(r.vramUsedBytes, 8589934592.0);
+		EXPECT_DOUBLE_EQ(r.vramTotalBytes, 25753026560.0);
+	};
+	check(id);
+	id.hasAddress = false;   // a driver without VK_EXT_pci_bus_info: found by its ids
+	check(id);
+
+	// Newer GPUs report only the current draw. A second card of the same model: which one is not known.
+	std::filesystem::remove(root + dev + "/hwmon/hwmon5/power1_average");
+	write(dev + "/hwmon/hwmon5/power1_input", "250000000\n");
+	HwReading r;
+	GpuReader::create(id, root)->read(&r);
+	EXPECT_NEAR(r.gpuPowerW, 250, 1e-6);
+	write("/sys/bus/pci/devices/0000:0c:00.0/vendor", "0x1002\n");
+	write("/sys/bus/pci/devices/0000:0c:00.0/device", "0x744c\n");
+	EXPECT_FALSE(GpuReader::create(id, root));
+}
+
+TEST_F(HwTest, NothingThereIsNa)
+{
+	HwReading r;
+	CpuReader(root).read(&r);
+	RamReader(root).read(&r);
+	EXPECT_EQ(hwSummary(r).find_first_of("0123456789"), std::string::npos) << hwSummary(r);
+	GpuId intel;
+	intel.vendorId = 0x8086;
+	EXPECT_FALSE(GpuReader::create(intel, root));
+	GpuId amd;
+	amd.vendorId = kVendorAmd;
+	amd.hasAddress = true;
+	EXPECT_FALSE(GpuReader::create(amd, root)) << "no such device directory";
+}
+
+// This machine's own numbers through the thread: they arrive, stop with the panel, and come back in a fork()ed child.
+TEST(HwMonitorThread, ReadsWhileAskedAndSurvivesFork)
+{
+	constexpr uint32_t kWanted = pml::kPanelCpuHw | pml::kPanelRam;
+	auto arrives = [&] {
+		for (int i = 0; i < 100; i++)
+		{
+			const HwReading r = HwMonitor::get().poll(kWanted, GpuId(), pml::monotonicNs());
+			if (!isNA(r.cpuUsagePct) && !isNA(r.ramUsedBytes))
+				return r.cpuUsagePct >= 0 && r.cpuUsagePct <= 100 && r.cpuBusiestPct >= r.cpuUsagePct - 1.0 &&
+				       r.ramUsedBytes < r.ramTotalBytes;
+			std::this_thread::sleep_for(std::chrono::milliseconds(50));
+		}
+		return false;
+	};
+	ASSERT_TRUE(arrives());
+	const pid_t child = ::fork();
+	ASSERT_GE(child, 0);
+	if (child == 0)
+	{
+		HwMonitor::childAfterFork();
+		::_exit(arrives() ? 0 : 1);
+	}
+	int status = -1;
+	ASSERT_EQ(::waitpid(child, &status, 0), child);
+	EXPECT_EQ(status, 0) << "the child has no thread until it starts its own";
+	std::this_thread::sleep_for(std::chrono::milliseconds(2700));
+	EXPECT_TRUE(isNA(HwMonitor::get().poll(kWanted, GpuId(), pml::monotonicNs()).ramUsedBytes))
+	    << "a panel that comes back starts empty, not with old numbers";
+	EXPECT_TRUE(arrives());
 }

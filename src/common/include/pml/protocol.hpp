@@ -103,6 +103,10 @@ enum OverlayPanel : uint32_t
 	kPanelVrr = 1u << 7,             // VRR readout: refresh rate now, swing, verdict (pml/metrics/vrr.hpp)
 	kPanelCap = 1u << 8,             // frame cap: target, method, wait per frame
 	// 1u << 9 was the experience score (removed 2026-11-13); the layer ignores the bit.
+	// Hardware monitoring (src/layer/overlay/hw_monitor.hpp), not in the default set: nothing is read until one is on.
+	kPanelGpuHw = 1u << 10,          // GPU usage, clock, temperature, power; VRAM used / total, memory clock
+	kPanelCpuHw = 1u << 11,          // CPU usage, busiest core, clock, temperature
+	kPanelRam = 1u << 12,            // system memory used / total, speed
 };
 
 // FrameRecord::flags

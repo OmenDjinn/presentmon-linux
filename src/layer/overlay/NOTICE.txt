@@ -4,9 +4,9 @@ Third-party material compiled into the overlay
 Dear ImGui (third_party/imgui), MIT, Copyright (c) 2014-2026 Omar Cornut.
   Compiled unmodified; configuration in imconfig_pml.h.
 
-Cousine-Regular.ttf (third_party/imgui/misc/fonts), by Steve Matteson,
-  Digitized data copyright (c) 2010 Google Corporation,
-  licensed under the SIL Open Font License, Version 1.1 (https://openfontlicense.org).
+Roboto-Medium.ttf (third_party/imgui/misc/fonts), by Christian Robertson,
+  Copyright 2011 Google Inc. All Rights Reserved.
+  Licensed under the Apache License, Version 2.0 (LICENSE-Roboto.txt in this directory).
   Embedded at build time as a byte array (cmake -P embed.cmake) and loaded from memory; nothing
   is read from disk at runtime. The font is embedded unmodified and is not sold on its own.
 

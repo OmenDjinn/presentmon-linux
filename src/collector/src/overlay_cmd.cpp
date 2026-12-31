@@ -4,6 +4,8 @@
 
 #include "options.hpp"
 
+#include <pml/overlay_panels.hpp>
+
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -17,12 +19,18 @@ namespace {
 
 void usage(FILE *out)
 {
-	std::fputs("usage: presentmon overlay show|hide|toggle|status [--process_name N] [--process_id P]\n"
-	           "                                              [--position top-left|top-right|bottom-left|bottom-right]\n"
-	           "                                              [--scale F|auto]\n"
-	           "  Without --process_name/--process_id every live layer-enabled process is addressed.\n"
-	           "  --position and --scale apply to show and toggle; status only reads.\n",
-	           out);
+	std::fprintf(out,
+	             "usage: presentmon overlay show|hide|toggle|status [--process_name N] [--process_id P]\n"
+	             "                                              [--position top-left|top-right|bottom-left|bottom-right]\n"
+	             "                                              [--scale F|auto] [--panels LIST]\n"
+	             "  Without --process_name/--process_id every live layer-enabled process is addressed.\n"
+	             "  --position, --scale and --panels apply to show, hide and toggle; status only reads.\n"
+	             "  --panels: what the overlay shows, comma-separated: %s.\n"
+	             "    fps,graph,gpu   exactly these          default   the usual set (all but gpu, cpu and ram)\n"
+	             "    +gpu,+cpu,+ram  add hardware readings  -vrr,-cap take some away  (hw = gpu, cpu, ram; all)\n"
+	             "    gpu: usage, clock, temperature, power, VRAM; cpu: usage, clock, temperature, busiest core;\n"
+	             "    ram: used, total, speed; cpu-time and gpu-time: milliseconds per frame.\n",
+	             pml::overlayPanelNames().c_str());
 }
 
 bool parsePosition(const char *s, pml::OverlayPosition *out)
@@ -67,6 +75,7 @@ int runOverlay(const std::vector<std::string> &args)
 
 	SegmentFilter filter;
 	bool havePosition = false, haveScale = false;
+	std::string panels;   // --panels as given: a list with signs changes each process's own set
 	pml::OverlayPosition position = pml::OverlayPosition::TopLeft;
 	uint32_t scalePermille = 0;
 	for (size_t i = 1; i < args.size(); ++i)
@@ -114,15 +123,31 @@ int runOverlay(const std::vector<std::string> &args)
 			}
 			haveScale = true;
 		}
+		else if (matchArg(args[i], "panels"))
+		{
+			uint32_t parsed = 0;
+			if (i + 1 >= args.size())
+			{
+				std::fputs("error: --panels expecting a list, such as +gpu,+cpu,+ram or default.\n", stderr);
+				return 1;
+			}
+			panels = args[++i];
+			// "No panel left" depends on what a process shows now; names are checked here, before any is changed.
+			if (!pml::parseOverlayPanels(panels, pml::kAllPanels, &parsed, &error))
+			{
+				std::fprintf(stderr, "error: --panels: %s.\n", error.c_str());
+				return 1;
+			}
+		}
 		else
 		{
 			std::fprintf(stderr, "error: unrecognized option '%s'.\n", args[i].c_str());
 			return 1;
 		}
 	}
-	if (action == "status" && (havePosition || haveScale))
+	if (action == "status" && (havePosition || haveScale || !panels.empty()))
 	{
-		std::fputs("error: --position and --scale cannot be used with 'status'.\n", stderr);
+		std::fputs("error: --position, --scale and --panels cannot be used with 'status'.\n", stderr);
 		return 1;
 	}
 
@@ -150,6 +175,13 @@ int runOverlay(const std::vector<std::string> &args)
 				ctl.position = uint32_t(position);
 			if (haveScale)
 				ctl.scalePermille = scalePermille;
+			std::string error;
+			if (!panels.empty() && !pml::parseOverlayPanels(panels, ctl.panels, &ctl.panels, &error))
+			{
+				std::fprintf(stderr, "error: %s[%d]: --panels: %s.\n", pml::headerString(h.processName).c_str(),
+				             int(h.pid), error.c_str());
+				return 1;
+			}
 			pml::writeOverlayControl(seg, ctl);
 			ctl = pml::readOverlayControl(seg);
 		}

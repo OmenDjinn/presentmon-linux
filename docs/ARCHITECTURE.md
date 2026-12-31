@@ -298,6 +298,15 @@ Zero means "missing" throughout PresentMon's code, so a real timestamp must neve
   finished records, in-process, and keeps rolling windows (fps, frame time graph, 1%/0.1% lows, CPU busy/wait,
   display latency, dropped frames, GPU busy/wait and GPU latency on a line of its own; GPU numbers show NA
   when fewer than half the frames of the last second have GPU data; the VRR readout, 3.4.1).
+- **Panels** (`OverlayControl::panels`, names in `pml/overlay_panels.hpp` for the environment, the CLI and `status`):
+  0 is the default set, everything except the hardware readings.
+- **Hardware panels** (GPU, CPU, RAM; `hw_monitor.*`): usage, clocks, temperatures, power and memory from NVML
+  (dlopen), amdgpu's sysfs and hwmon files, `/proc/stat`, cpufreq, hwmon and `/proc/meminfo`, the RAM speed from
+  udev's copy of the DMI table (the table itself is root's). A driver call can take milliseconds, so none is made in a
+  present: a thread (`pml-hwmon`) reads every 500 ms while a hardware panel was drawn in the last 2 s and sleeps on a
+  condition variable otherwise; presents take a copy every 250 ms. The thread starts with the first hardware panel, so
+  a game that never shows one has neither the thread nor NVML. The GPU is the one the game's device is on
+  (`VK_EXT_pci_bus_info`, else the only card with its vendor and device id). A `fork()`ed child gets a new monitor.
 - Hidden by default when the layer is enabled. Env: `PRESENTMON_OVERLAY=1` (visible from the start), `0` (loaded but
   hidden, can be shown from the CLI; the default, an empty value included) or `off` (not loaded, swapchain untouched). Only `off` leaves the swapchain
   exactly as the app created it: `0` still adds `COLOR_ATTACHMENT` usage, because usage is fixed at creation and
@@ -314,9 +323,14 @@ Zero means "missing" throughout PresentMon's code, so a real timestamp must neve
   Display numbers lag one displayed frame, as in PresentMon's own V2 output.
 - On a swapchain without present timing (a driver without `VK_EXT_present_timing`, or a failed setup), the overlay
   still shows frame rate and frame times from CPU-side present times; display numbers stay NA.
-- Font: Cousine Regular from ImGui's `misc/fonts` (SIL OFL 1.1), embedded in the layer. Every printable ASCII
-  glyph is baked when the backend is created or the scale changes, and all text the overlay shows comes from fixed
-  tables (runtime, present mode, format, colour space) and numbers, so no glyph is added mid-frame.
+- Layout: one large number (the frame rate on the screen), then groups of rows with a name, right-aligned numbers in
+  fixed columns and small captions and units, so that numbers do not move while they change. White is for values
+  only. The graph's two colours stay apart for protan, deutan and tritan eyes (OKLab distance 27 or more); state colours
+  always stand next to a word or a number.
+- Font: Roboto Medium from ImGui's `misc/fonts` (Apache 2.0; its digits are all equally wide), embedded in the layer,
+  in four sizes. Every printable ASCII glyph (digits only for the large size) is baked when the backend is created or
+  the scale changes, and all text the overlay shows comes from fixed tables (runtime, present mode, format, colour
+  space) and numbers, so no glyph is added mid-frame (`UiTest.WarmUpCoversEveryGlyph`).
 - Nothing in the present path waits for the GPU. The font atlas upload is recorded into the overlay's own command
   buffer for that present, ahead of its render pass (as MangoHud and Mesa's overlay layer do); a changed atlas
   becomes a new image, and replaced images and staging buffers are freed once the per-image fences show the GPU
@@ -363,7 +377,7 @@ A monitor's counter measures the refresh cycles the panel receives, not the game
 - Not seen: refreshes the compositor adds without a game frame (KWin's cursor-only commits while the game runs under
   about 50 fps, FINDINGS 7).
 
-Overlay row: `VRR    141 Hz  ±3   stable`, with the cause on a second line when jittery, unstable or below range
+Overlay row: `VRR  141 Hz  ±3  stable`, with the cause on a second line when jittery, unstable or below range
 (`VRR     60 Hz  ±16  below range` / `frame rate under the VRR floor`); `VRR    off    fixed 240 Hz` with VRR off;
 `VRR?` when the data cannot tell whether VRR is on.
 

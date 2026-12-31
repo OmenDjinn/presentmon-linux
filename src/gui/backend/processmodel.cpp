@@ -5,6 +5,7 @@
 
 #include <pml/clock.hpp>
 #include <pml/fg_status.hpp>
+#include <pml/overlay_panels.hpp>
 #include <pml/shm.hpp>
 
 #include <QVariantMap>
@@ -19,9 +20,6 @@ constexpr uint64_t kIdleAfterNs = 1'500'000'000;   // no heartbeat for this long
 // QML) would divide a handful of presents by a few milliseconds, so such a sample is skipped and the
 // baseline stays where it was.
 constexpr uint64_t kMinRateWindowNs = 100'000'000;
-constexpr uint32_t kAllPanels = pml::kPanelFps | pml::kPanelFrameTimeGraph | pml::kPanelCpu | pml::kPanelGpu |
-                                pml::kPanelLatency | pml::kPanelSwapchain | pml::kPanelDropped | pml::kPanelVrr |
-                                pml::kPanelCap;
 
 } // namespace
 
@@ -440,7 +438,7 @@ bool ProcessModel::setOverlayPanels(int pid, int panels)
 	Entry *e = find(pid);
 	if (!e || panels < 0)
 		return false;
-	modifyOverlay(*e->segment, [&](pml::OverlayControl &c) { c.panels = uint32_t(panels) & kAllPanels; return true; });
+	modifyOverlay(*e->segment, [&](pml::OverlayControl &c) { c.panels = uint32_t(panels) & pml::kAllPanels; return true; });
 	updateEntry(*e, pml::monotonicNs());
 	return true;
 }

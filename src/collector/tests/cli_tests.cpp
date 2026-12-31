@@ -10,6 +10,7 @@
 
 #include <pml/clock.hpp>
 #include <pml/fg_status.hpp>
+#include <pml/overlay_panels.hpp>
 #include <pml/shm.hpp>
 
 #include <gtest/gtest.h>
@@ -525,7 +526,7 @@ TEST_F(CliTest, ListShowsProcessSwapchainAndOverlay)
 	std::string out = list.out();
 	for (const std::string &needle :
 	     { procName_ + ".exe[" + std::to_string(producerPid()) + "]", std::string("engine=DXVK"), std::string("state=live"),
-	       std::string("heartbeat="), std::string("s ago"), std::string("overlay: visible, top-left, scale auto, available"),
+	       std::string("heartbeat="), std::string("s ago"), std::string("overlay: visible, top-left, scale auto, panels default, available"),
 	       std::string("swapchain #1 0x00000000ABC0DE12"), std::string("2560x1440"), std::string("B8G8R8A8_UNORM"),
 	       std::string("SRGB_NONLINEAR"), std::string("FIFO"), std::string("Wayland"),
 	       std::string("supported=QUEUE_OPERATIONS_END+IMAGE_FIRST_PIXEL_OUT"), std::string("flags=layer-timing"),
@@ -581,7 +582,7 @@ TEST_F(CliTest, OverlayControlRoundTripThroughTheSegment)
 	EXPECT_EQ(c0.available, 1u);
 
 	std::string out = run({ "status" });
-	EXPECT_NE(out.find("overlay visible, top-left, scale auto, available"), std::string::npos) << out;
+	EXPECT_NE(out.find("overlay visible, top-left, scale auto, panels default, available"), std::string::npos) << out;
 	EXPECT_EQ(pml::readOverlayControl(*seg).generation, c0.generation) << "status must not write";
 
 	out = run({ "toggle" });
@@ -603,7 +604,7 @@ TEST_F(CliTest, OverlayControlRoundTripThroughTheSegment)
 	EXPECT_EQ(c3.position, uint32_t(pml::OverlayPosition::BottomRight));
 	EXPECT_EQ(c3.scalePermille, 1500u);
 	EXPECT_EQ(c3.available, 1u) << "the CLI must not touch `available`";
-	EXPECT_NE(out.find("visible, bottom-right, scale 1.50, available"), std::string::npos) << out;
+	EXPECT_NE(out.find("visible, bottom-right, scale 1.50, panels default, available"), std::string::npos) << out;
 
 	// position/scale are kept by a plain toggle; scale can go back to auto
 	run({ "toggle" });
@@ -613,8 +614,32 @@ TEST_F(CliTest, OverlayControlRoundTripThroughTheSegment)
 	EXPECT_EQ(c3.scalePermille, 0u);
 	EXPECT_EQ(c3.position, uint32_t(pml::OverlayPosition::TopLeft));
 
+	// Panels: signs change what the process shows now, a plain list replaces it.
+	out = run({ "show", "--panels", "+gpu,+cpu,+ram" });
+	EXPECT_EQ(pml::readOverlayControl(*seg).panels, pml::kAllPanels);
+	EXPECT_NE(out.find("panels default,+gpu,+cpu,+ram,"), std::string::npos) << out;
+	run({ "show", "--panels", "-cpu,-vrr" });
+	EXPECT_EQ(pml::readOverlayControl(*seg).panels, pml::kAllPanels & ~(pml::kPanelCpuHw | pml::kPanelVrr));
+	run({ "toggle" });
+	EXPECT_EQ(pml::readOverlayControl(*seg).panels, pml::kAllPanels & ~(pml::kPanelCpuHw | pml::kPanelVrr))
+	    << "a plain toggle keeps the panels";
+	out = run({ "show", "--panels", "fps,graph,hw" });
+	EXPECT_EQ(pml::readOverlayControl(*seg).panels,
+	          uint32_t(pml::kPanelFps | pml::kPanelFrameTimeGraph) | pml::kHardwarePanels);
+	run({ "show", "--panels", "default" });
+	EXPECT_EQ(pml::readOverlayControl(*seg).panels, 0u);
+
 	// Errors
 	int code = 0;
+	const uint32_t generation = pml::readOverlayControl(*seg).generation;
+	out = run({ "show", "--panels", "+gpu,+vram" }, &code);
+	EXPECT_EQ(code, 1) << out;
+	EXPECT_NE(out.find("unknown panel 'vram'"), std::string::npos) << out;
+	out = run({ "show", "--panels", "-default" }, &code);
+	EXPECT_EQ(code, 1) << out << "nothing would be left to show";
+	out = run({ "status", "--panels", "fps" }, &code);
+	EXPECT_EQ(code, 1) << out;
+	EXPECT_EQ(pml::readOverlayControl(*seg).generation, generation) << "a rejected list writes nothing";
 	out = run({ "show", "--position", "middle" }, &code);
 	EXPECT_EQ(code, 1) << out;
 	out = run({ "show", "--scale", "99" }, &code);
