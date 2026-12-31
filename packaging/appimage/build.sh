@@ -25,7 +25,8 @@ strip --strip-unneeded "$appdir/usr/bin/presentmon-gui" "$appdir/usr/bin/present
 api="$(sed -n 's/.*"api_version": "\([^"]*\)".*/\1/p' "$build/layer/VkLayer_presentmon.json")"
 sed "s|@PML_LAYER_API_VERSION@|$api|" "$src/src/layer/VkLayer_presentmon.json.in" \
 	> "$appdir/usr/share/presentmon-linux/VkLayer_presentmon.json"
-cp "$src/LICENSE" "$src/THIRD_PARTY_NOTICES.md" "$appdir/usr/share/presentmon-linux/"
+cp "$src/LICENSE" "$src/THIRD_PARTY_NOTICES.md" "$src/src/layer/overlay/LICENSE-Roboto.txt" \
+	"$appdir/usr/share/presentmon-linux/"
 
 export QMAKE="${QMAKE:-$(command -v qmake6)}"
 # Kirigami's platform plugin of the org.kde.desktop style (colours and fonts of the desktop): loaded by name at
