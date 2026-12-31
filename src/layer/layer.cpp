@@ -1145,7 +1145,9 @@ VKAPI_ATTR VkResult VKAPI_CALL hookCreateSwapchain(VkDevice device, const VkSwap
 				old->broker->poll();
 	}
 
-	if (sw->managed || sw->overlayActive)
+	// Also one with neither present timing nor an overlay (PRESENTMON_OVERLAY=off on such a driver), as long as there is
+	// a segment: presents on a device that counts none are passed through without a record.
+	if (sw->managed || sw->overlayActive || sw->segmentSlot != UINT32_MAX)
 	{
 		sw->counted = true;
 		dev->managedSwapchains.fetch_add(1);
