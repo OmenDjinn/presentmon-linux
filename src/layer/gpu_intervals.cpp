@@ -26,7 +26,6 @@ void GpuFrameAttributor::add(GpuInterval interval)
 
 GpuFrameWork GpuFrameAttributor::take(uint64_t readyNs, uint64_t presentStartNs)
 {
-	GpuFrameWork w;
 	scratch_.clear();
 	const uint64_t floorNs = std::max(lastReadyNs_, readyNs > kMaxFrameSpanNs ? readyNs - kMaxFrameSpanNs : 0);
 	size_t keep = 0;
@@ -42,6 +41,35 @@ GpuFrameWork GpuFrameAttributor::take(uint64_t readyNs, uint64_t presentStartNs)
 	}
 	pending_.resize(keep);
 	lastReadyNs_ = std::max(lastReadyNs_, readyNs);
+	return sumScratch();
+}
+
+GpuFrameWork GpuFrameAttributor::takeSubmitted(uint64_t presentStartNs)
+{
+	scratch_.clear();
+	const uint64_t floorNs =
+	    std::max(lastReadyNs_, presentStartNs > kMaxFrameSpanNs ? presentStartNs - kMaxFrameSpanNs : 0);
+	size_t keep = 0;
+	for (size_t i = 0; i < pending_.size(); i++)
+	{
+		const GpuInterval &iv = pending_[i];
+		if (iv.endNs <= floorNs)
+			dropped_++;
+		else if (iv.submitNs < presentStartNs)
+			scratch_.push_back(iv);
+		else
+			pending_[keep++] = iv;
+	}
+	pending_.resize(keep);
+	const GpuFrameWork w = sumScratch();
+	lastReadyNs_ = std::max(lastReadyNs_, w.endNs);
+	return w;
+}
+
+// The union of the intervals in scratch_ (reordered).
+GpuFrameWork GpuFrameAttributor::sumScratch()
+{
+	GpuFrameWork w;
 	if (scratch_.empty())
 		return w;
 
@@ -67,6 +95,7 @@ GpuFrameWork GpuFrameAttributor::take(uint64_t readyNs, uint64_t presentStartNs)
 
 	w.valid = true;
 	w.startNs = scratch_[0].startNs;
+	w.endNs = curEnd;
 	w.busyNs = busy;
 	w.intervals = uint32_t(scratch_.size());
 	return w;

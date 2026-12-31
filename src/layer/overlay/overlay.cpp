@@ -917,6 +917,9 @@ void describeCap(const OvSwapchain &s, UiParams *up)
 		case pml::CapMethod::Reflex:
 			up->capDetail = "Reflex";
 			break;
+		case pml::CapMethod::AntiLag:
+			up->capDetail = "Anti-Lag";
+			break;
 		case pml::CapMethod::PresentLate:
 		case pml::CapMethod::PresentEarly:
 		case pml::CapMethod::FrameThread:

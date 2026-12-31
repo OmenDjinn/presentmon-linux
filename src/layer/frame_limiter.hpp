@@ -211,4 +211,13 @@ uint32_t capIntervalUs(double fps);
 // What the layer sends down: the app's own interval raised to the cap's (a game's own cap stays if lower fps).
 inline uint32_t mergedIntervalUs(uint32_t appUs, uint32_t capUs) { return appUs > capUs ? appUs : capUs; }
 
+// VK_AMD_anti_lag maxFPS for a cap: whole frames per second only (the field is an integer). A cap within 0.001 fps of
+// a whole rate gives it; any other (59.94) gives 0, and the cap stays at the present instead of running 1 fps off.
+uint32_t antiLagFps(double fps);
+// What the layer sends down: the app's own maxFPS when it is lower (0 = the app has none).
+inline uint32_t mergedAntiLagFps(uint32_t appFps, uint32_t capFps)
+{
+	return appFps && (appFps < capFps || !capFps) ? appFps : capFps;
+}
+
 } // namespace pml::layer

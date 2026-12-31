@@ -13,7 +13,7 @@ until you know them.
 
 | Path | What |
 |---|---|
-| `src/layer/` | Implicit Vulkan layer: `layer.cpp` (hooks, present path, frame cap plan/holds, NV_low_latency2), `timing_broker.*` (shares VK_EXT_present_timing and present IDs with the app), `gpu_timer.*` (GPU timestamps), `frame_limiter.*` / `frame_cap.*` (cap), `process_segment.*` (shm ring) |
+| `src/layer/` | Implicit Vulkan layer: `layer.cpp` (hooks, present path, frame cap plan/holds, NV_low_latency2, AMD anti-lag), `timing_broker.*` (shares VK_EXT_present_timing and present IDs with the app), `gpu_timer.*` (GPU timestamps), `frame_limiter.*` / `frame_cap.*` (cap), `process_segment.*` (shm ring) |
 | `src/layer/overlay/` | Dear ImGui overlay: `stats.*` (rolling windows), `ui.cpp` (panels) |
 | `src/metrics/` | Intel's metrics code adapter (`engine`, `adapter`), `summary` (avg/percentiles/lows/GQI), `vrr` (VRR readout) |
 | `src/common/` | `protocol.hpp` (shm layout, FrameRecord, Overlay/CapControl), `shm.*`, `drm_outputs.*` |
@@ -80,7 +80,7 @@ move the old `.so` aside first instead of overwriting it** (`mv lib.so lib.so.ol
    - Load: `--fps N` (its own cap), `--cpu-ms`, `--gpu-ms`, `--stutter-every N --stutter-ms M`, `--jitter-ms J`.
    - Present: `--present-mode fifo|mailbox|immediate`.
    - Window: `--fullscreen --display D`.
-   - DXVK-like behaviour: `--ll2` (Reflex), `--app-present-id`, `--app-timing`.
+   - DXVK-like behaviour: `--ll2` (Reflex), `--anti-lag` (AMD), `--app-present-id`, `--app-timing`.
    - Frame generation: `--framegen M` (M-1 generated presents per real frame), `--framegen-shape burst|async`,
      `--framegen-handoff drop|block`, `--framegen-thread-name NAME`; with `--ll2` the layer
      counts it like a Reflex game with frame generation (a simulation). `--framegen-oob` adds vkd3d-proton's
@@ -112,6 +112,9 @@ move the old `.so` aside first instead of overwriting it** (`mv lib.so lib.so.ol
 | Test window opens on the wrong screen although a rule forces one | The rule is applied late or not at all for a new window | Start it, then `kwin-test-rule add <class> <output> above` (moves the open window), then `check` |
 | A metric looks great on a broken run | It ignores screen times (GQI) or one kind of stutter | Check screen intervals and MsAnimationError (FINDINGS 8) |
 | Proton test window on the wrong screen | Class `steam_proton` not covered by a window rule | Add a rule for it during the run |
+| Display columns NA for a v1-id game on AMD | Mesa reports only present_id2 ids | The layer sends v1 ids as present_id2 on non-NVIDIA drivers (`PRESENTMON_PRESENT_ID1`); FINDINGS, AMD / Mesa |
+| GPU columns missing or too large around displayed mailbox frames on Mesa | Mesa raises the ready time of a report taken out of order to a later present's | `kFrameReadyReplaced` in the record; FINDINGS, AMD / Mesa |
+| Live tests fail on a 60 Hz screen | They assume a faster one | List at the end of FINDINGS |
 | GitHub reports the license as NOASSERTION | Extra text in LICENSE | Keep LICENSE the plain MIT text |
 
 ## Before you finish a change

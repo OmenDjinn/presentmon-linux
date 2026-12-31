@@ -107,6 +107,28 @@ TEST(GpuAttributor, FrameWithoutReadyTimeDropsItsWork)
 	EXPECT_EQ(w.busyNs, ms(2));
 }
 
+TEST(GpuAttributor, ReplacedReadyTimeTakesOnlyTheWorkSubmittedForTheFrame)
+{
+	// The frame's reported ready time was a later present's (6 ms here): taking by it would swallow frames 2 and 3.
+	GpuFrameAttributor a;
+	a.add({ms(1), ms(1.5), ms(0.5)});   // frame 1, presented at 1.1 ms
+	a.add({ms(3), ms(3.5), ms(2.5)});   // frame 2
+	a.add({ms(5), ms(5.5), ms(4.5)});   // frame 3
+	GpuFrameWork w = a.takeSubmitted(ms(1.1));
+	ASSERT_TRUE(w.valid);
+	EXPECT_EQ(w.startNs, ms(1));
+	EXPECT_EQ(w.endNs, ms(1.5));
+	EXPECT_EQ(w.busyNs, ms(0.5));
+	for (double at : {3.0, 5.0})
+	{
+		w = a.take(ms(at + 0.6), ms(at + 0.1));
+		ASSERT_TRUE(w.valid) << at;
+		EXPECT_EQ(w.startNs, ms(at));
+		EXPECT_EQ(w.busyNs, ms(0.5));
+	}
+	EXPECT_FALSE(a.takeSubmitted(ms(9)).valid) << "no work of its own: no GPU numbers";
+}
+
 TEST(GpuAttributor, BadIntervalsAreClampedAndPendingIsCapped)
 {
 	GpuFrameAttributor a;

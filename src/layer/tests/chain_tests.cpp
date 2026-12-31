@@ -113,6 +113,53 @@ TEST(PresentChain, ReplacesTheAppsTimingAndIdNodesAndCopiesTheOthers)
 	EXPECT_EQ(appId2.pPresentIds, appIds);
 }
 
+// Mesa reports only present_id2 ids: a v1 app's VkPresentIdKHR goes down as a VkPresentId2KHR (same ids) and the
+// v1 node is left out, everything else of the app's chain stays.
+TEST(PresentChain, PresentId1IsReplacedByPresentId2WhenAsked)
+{
+	VkSwapchainKHR sc[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
+	uint32_t idx[2] = {0, 1};
+	VkPresentRegionsKHR regions = {VK_STRUCTURE_TYPE_PRESENT_REGIONS_KHR};
+	uint64_t appIds[2] = {41, 42};
+	VkPresentIdKHR appId1 = {VK_STRUCTURE_TYPE_PRESENT_ID_KHR, &regions, 2, appIds};
+	VkFence fences[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
+	VkSwapchainPresentFenceInfoKHR fenceInfo = {VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_FENCE_INFO_KHR, &appId1, 2, fences};
+	VkPresentInfoKHR src = basePresent(sc, idx, 2);
+	src.pNext = &fenceInfo;
+
+	uint64_t ids[2] = {41, 42};
+	PresentChain chain;
+	VkPresentInfoKHR out;
+	ASSERT_TRUE(chain.rebuild(src, nullptr, ids, nullptr, &out, nullptr, true));
+	auto types = chainTypes(out.pNext);
+	std::vector<VkStructureType> expected = {VK_STRUCTURE_TYPE_PRESENT_ID_2_KHR,
+	                                         VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_FENCE_INFO_KHR,
+	                                         VK_STRUCTURE_TYPE_PRESENT_REGIONS_KHR};
+	EXPECT_EQ(types, expected);
+	auto *id2 = static_cast<const VkPresentId2KHR *>(out.pNext);
+	EXPECT_EQ(id2->swapchainCount, 2u);
+	EXPECT_EQ(id2->pPresentIds[0], 41u);
+	EXPECT_EQ(id2->pPresentIds[1], 42u);
+	auto *copiedFence = static_cast<const VkSwapchainPresentFenceInfoKHR *>(id2->pNext);
+	EXPECT_NE(copiedFence, &fenceInfo);
+	EXPECT_EQ(copiedFence->pNext, &regions) << "the tail after the dropped v1 node is shared";
+	// The application's chain is untouched.
+	EXPECT_EQ(src.pNext, &fenceInfo);
+	EXPECT_EQ(fenceInfo.pNext, &appId1);
+	EXPECT_EQ(appId1.pNext, &regions);
+
+	// Without the flag (NVIDIA: v1 ids are reported) the v1 node stays next to an added id2 node.
+	ASSERT_TRUE(chain.rebuild(src, nullptr, ids, nullptr, &out));
+	types = chainTypes(out.pNext);
+	expected = {VK_STRUCTURE_TYPE_PRESENT_ID_2_KHR, VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_FENCE_INFO_KHR,
+	            VK_STRUCTURE_TYPE_PRESENT_ID_KHR, VK_STRUCTURE_TYPE_PRESENT_REGIONS_KHR};
+	EXPECT_EQ(types, expected);
+
+	// The flag needs ids: without them nothing is dropped.
+	ASSERT_TRUE(chain.rebuild(src, nullptr, nullptr, nullptr, &out, nullptr, true));
+	EXPECT_EQ(out.pNext, &fenceInfo);
+}
+
 TEST(PresentChain, UnknownNodeBeforeAReplacedOneFailsInsteadOfGuessing)
 {
 	VkSwapchainKHR sc[1] = {VK_NULL_HANDLE};

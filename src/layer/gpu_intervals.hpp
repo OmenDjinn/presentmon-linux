@@ -33,6 +33,7 @@ struct GpuFrameWork
 {
 	bool valid = false;     // false: no interval belonged to the frame (gpuStartNs stays 0 = NA)
 	uint64_t startNs = 0;
+	uint64_t endNs = 0;     // the latest end of those intervals
 	uint64_t busyNs = 0;
 	uint32_t intervals = 0;
 };
@@ -55,6 +56,9 @@ public:
 	// more than kMaxFrameSpanNs before this one (work before the first frame, a loading screen) are dropped,
 	// not charged to this frame.
 	GpuFrameWork take(uint64_t readyNs, uint64_t presentStartNs);
+	// A frame whose ready time is known to be wrong (kFrameReadyReplaced): takes the pending intervals submitted before
+	// its present call. Its own work is among them; so is any of the next frame's that was submitted that early.
+	GpuFrameWork takeSubmitted(uint64_t presentStartNs);
 	// A frame without a ready time: its work cannot be told apart, so it gets no GPU numbers, and
 	// intervals that ended before cutNs (the frame's present end) are dropped instead of inflating the
 	// next frame's numbers.
@@ -64,6 +68,8 @@ public:
 	uint64_t dropped() const { return dropped_; }
 
 private:
+	GpuFrameWork sumScratch();
+
 	std::vector<GpuInterval> pending_;
 	std::vector<GpuInterval> scratch_;
 	uint64_t dropped_ = 0;

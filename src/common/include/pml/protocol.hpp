@@ -119,7 +119,11 @@ enum FrameFlag : uint32_t
 	kFramePresentFailed = 1u << 8,     // presentResult < 0
 	kFrameSuboptimal = 1u << 9,        // presentResult == VK_SUBOPTIMAL_KHR
 	kFrameCapWait = 1u << 10,          // the layer's frame cap held this present (capWaitNs is how long)
-	kFrameCapReflex = 1u << 11,        // the cap was enforced through the app's NV_low_latency2 interval (no layer wait)
+	kFrameCapReflex = 1u << 11,        // the cap was enforced through the app's NV_low_latency2 interval or its
+	                                   // VK_AMD_anti_lag maxFPS (no layer wait)
+	kFrameReadyReplaced = 1u << 12,    // the driver overwrote the ready time with a later present's (Mesa, reports taken
+	                                   // out of order): readyNs is the end of the frame's own GPU work, or 0 without
+	                                   // the layer's GPU timing
 };
 
 // SwapchainInfo::timingFlags
@@ -295,7 +299,8 @@ inline constexpr uint32_t kCapMaxFgLayout = 3;
 // CapControl::flags
 enum CapFlag : uint32_t
 {
-	kCapNoReflex = 1u << 0,   // never use the app's NV_low_latency2 interval, always wait in the present
+	kCapNoReflex = 1u << 0,   // never use the app's NV_low_latency2 interval or AMD Anti-Lag maxFPS, always wait in the
+	                          // present
 };
 
 // How the cap is enforced right now (CapControl::method, written by the layer).
@@ -312,6 +317,8 @@ enum class CapMethod : uint32_t
 	                    // delayed after the driver's present
 	PredictiveFrameThread = 6,  // predictive placement, the next frame's start delayed on the app's frame-pacing
 	                            // thread (as FrameThread)
+	AntiLag = 7,        // through the app's VK_AMD_anti_lag maxFPS (the wait is the driver's sleep in the game's
+	                    // vkAntiLagUpdateAMD at the start of its frame): AMD's counterpart of Reflex
 };
 
 // Frame cap control, in the control area. Readers (CLI, GUI) write the first half and bump `generation`;

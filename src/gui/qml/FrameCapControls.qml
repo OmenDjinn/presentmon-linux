@@ -23,7 +23,8 @@ ColumnLayout {
     property bool fgNotApplied: false
     property real effective: 0      // cap in force (0 = none)
     property int method: 0          // pml::CapMethod: 1 after the present, 2 front edge, 3 Reflex, 4 held on the
-                                    // game's frame thread, 5 predictive, 6 predictive held on the frame thread
+                                    // game's frame thread, 5 predictive, 6 predictive held on the frame thread,
+                                    // 7 AMD Anti-Lag
     property real waitMs: 0
     property int vrr: 0             // auto: 0 unknown, 1 on, 2 off
     property real refreshHz: 0
@@ -46,6 +47,8 @@ ColumnLayout {
             const rate = Fmt.num(controls.effective, controls.effective % 1 === 0 ? 0 : 2) + " fps"
             if (controls.method === 3)
                 return "In force: " + rate + " through the game's Reflex (the wait happens at the start of the game's frame)."
+            if (controls.method === 7)
+                return "In force: " + rate + " through the game's AMD Anti-Lag (the wait happens at the start of the game's frame)."
             const lateSync = controls.placement === 3 ? "back edge sync, on a clock" : "async"
             const where = controls.method === 2 ? "before the present (front edge sync)"
                         : controls.method === 4 ? "on the game's frame-pacing thread, where DXVK's own limiter waits (" + lateSync + ")"
@@ -143,9 +146,9 @@ ColumnLayout {
         }
 
         QQC2.CheckBox {
-            Kirigami.FormData.label: "Reflex:"
+            Kirigami.FormData.label: "Reflex / Anti-Lag:"
             visible: controls.mode !== 0
-            text: "Use the game's Reflex when it has it"
+            text: "Use the game's Reflex or AMD Anti-Lag when it has it"
             checked: controls.reflex
             onToggled: {
                 controls.apply(controls.mode, controls.fps, controls.placement, checked, controls.fg, controls.fgLayout)
@@ -153,7 +156,7 @@ ColumnLayout {
             }
             QQC2.ToolTip.visible: hovered
             QQC2.ToolTip.delay: Kirigami.Units.toolTipDelay
-            QQC2.ToolTip.text: "With Reflex on in the game and async or back edge sync, the cap goes into Reflex's own frame interval, so the game waits before it reads input: lower latency than any wait at the present. Reflex only spaces the frames' starts evenly; front edge and predictive sync space the frames themselves evenly and do not use it, except for a Reflex game's first frames and where frame generation makes them fall back to async."
+            QQC2.ToolTip.text: "With Reflex (NVIDIA) or Anti-Lag (AMD) on in the game and async or back edge sync, the cap goes into its own frame interval, so the game waits before it reads input: lower latency than any wait at the present. Anti-Lag takes whole frame rates only; any other cap stays at the present. Both only space the frames' starts evenly; front edge and predictive sync space the frames themselves evenly and do not use them, except for a Reflex game's first frames and where frame generation makes them fall back to async."
         }
 
         QQC2.ComboBox {
@@ -201,7 +204,7 @@ ColumnLayout {
     }
     QQC2.Label {
         visible: controls.available && controls.mode !== 0 && (controls.method === 1 || controls.method === 2)
-        text: "In DXVK and VKD3D games with V-Sync off the wait sits on the translation layer's submit thread, like MangoHud's, and adds about a frame of latency (measured: +9 ms at 100 fps). With V-Sync on the cap holds the game's own present wait instead and costs nothing; a game's own limiter, DXVK_FRAME_RATE or Reflex also avoid it."
+        text: "In DXVK and VKD3D games with V-Sync off the wait sits on the translation layer's submit thread, like MangoHud's, and adds about a frame of latency (measured: +9 ms at 100 fps). With V-Sync on the cap holds the game's own present wait instead and costs nothing; a game's own limiter, DXVK_FRAME_RATE, Reflex or AMD Anti-Lag also avoid it."
         color: Kirigami.Theme.disabledTextColor
         font: Kirigami.Theme.smallFont
         wrapMode: Text.WordWrap

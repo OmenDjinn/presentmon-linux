@@ -503,6 +503,27 @@ bool TimingBroker::toMonotonic(uint32_t domain, uint64_t domainId, uint32_t stag
 // Emission, in present order
 // ---------------------------------------------------------------------------------------
 
+// Whether the driver overwrote the QUEUE_OPERATIONS_END time of `e`. Mesa's WSI (wsi_common.c, 26.3) makes these times
+// strictly increasing in the order it returns the reports: a time below the newest one returned becomes that one + 1 ns.
+// Reports are taken out of order here, so a displayed frame, whose report completes after those of the presents that
+// replaced it (mailbox, immediate), gets a later present's time. On one queue a present's operations never end after a
+// later present's, so a time just above a later present's is not this present's own; its own is lost. Later presents
+// are all still in entries_: records go out in present order.
+bool TimingBroker::readyTimeReplaced(const Entry &e) const
+{
+	constexpr uint32_t kReady = VK_PRESENT_STAGE_QUEUE_OPERATIONS_END_BIT_EXT;
+	constexpr uint64_t kMaxBumpNs = 64;   // 1 ns per report raised in a row
+	const uint64_t ready = e.times[stageIndex(kReady)];
+	for (auto it = entries_.rbegin(); it != entries_.rend() && it->token > e.token; ++it)
+	{
+		const uint64_t later = it->times[stageIndex(kReady)];
+		if ((it->haveMask & kReady) && it->timeDomain == e.timeDomain && it->timeDomainId == e.timeDomainId &&
+		    ready > later && ready - later <= kMaxBumpNs)
+			return true;
+	}
+	return false;
+}
+
 void TimingBroker::emitLocked(Entry &e, bool lost)
 {
 	FrameRecord r = e.rec;
@@ -517,6 +538,11 @@ void TimingBroker::emitLocked(Entry &e, bool lost)
 			return out;
 		};
 		r.readyNs = convert(VK_PRESENT_STAGE_QUEUE_OPERATIONS_END_BIT_EXT);
+		if (r.readyNs && readyTimeReplaced(e))
+		{
+			r.readyNs = 0;   // GpuTimer::fill puts the end of the frame's own GPU work here
+			r.flags |= kFrameReadyReplaced;
+		}
 		r.latchNs = convert(VK_PRESENT_STAGE_REQUEST_DEQUEUED_BIT_EXT);
 		uint64_t visible = convert(VK_PRESENT_STAGE_IMAGE_FIRST_PIXEL_VISIBLE_BIT_EXT);
 		uint64_t firstOut = convert(VK_PRESENT_STAGE_IMAGE_FIRST_PIXEL_OUT_BIT_EXT);

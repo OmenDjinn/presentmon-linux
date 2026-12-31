@@ -139,6 +139,8 @@ struct Options
 	bool inputReactive = false;
 	bool ll2 = false;              // --ll2: VK_NV_low_latency2 like vkd3d-proton / DXVK-NVAPI with Reflex on
 	uint32_t ll2IntervalUs = 0;    // --ll2-interval-us: the app's own minimumIntervalUs (its own Reflex cap)
+	bool antiLag = false;          // --anti-lag: VK_AMD_anti_lag updates at the start of the frame and before the present
+	uint32_t antiLagFps = 0;       // --anti-lag-fps: the app's own maxFPS (its own Anti-Lag cap)
 	std::string logPath;
 	std::string wsi = "wayland";
 	uint32_t frameLatency = 2;
@@ -199,6 +201,9 @@ void printHelp()
 		"                       vkLatencySleepNV + a timeline semaphore wait at the start of every frame (before the\n"
 		"                       frame's CPU work), latency markers; present ids (VK_KHR_present_id) are chained\n"
 		"  --ll2-interval-us N  the app's own minimumIntervalUs (a Reflex frame cap), default 0\n"
+		"  --anti-lag           VK_AMD_anti_lag: an INPUT stage update before the frame's CPU work and a PRESENT stage\n"
+		"                       one before its present (not with --framegen)\n"
+		"  --anti-lag-fps N     the app's own maxFPS (an Anti-Lag frame cap), default 0; implies --anti-lag\n"
 		"  --app-timing         VK_EXT_present_timing: one-stage timing request on every present,\n"
 		"                       polled every frame like DXVK, every report validated. Implies\n"
 		"                       present_id2 IDs (without waiting unless --app-present-id); not with\n"
@@ -329,6 +334,8 @@ bool parseArgs(int argc, char **argv, Options &o)
 		}
 		else if (a == "--app-timing") o.appTiming = true;
 		else if (a == "--ll2") o.ll2 = true;
+		else if (a == "--anti-lag") o.antiLag = true;
+		else if (a == "--anti-lag-fps") { if (!num(d) || d < 0 || d > 1e6) return false; o.antiLagFps = uint32_t(d); o.antiLag = true; }
 		else if (a == "--ll2-interval-us") { if (!num(d) || d < 0 || d > 1e6) return false; o.ll2IntervalUs = uint32_t(d); o.ll2 = true; }
 		else if (a == "--input-reactive") o.inputReactive = true;
 		else if (a == "--framegen") {
@@ -362,6 +369,10 @@ bool parseArgs(int argc, char **argv, Options &o)
 	}
 	if (!o.framegen && (!o.fgShape.empty() || !o.fgHandoff.empty() || o.fgThreadNameSet || o.fgOob)) {
 		fprintf(stderr, "vk_truth: --framegen-shape, --framegen-handoff, --framegen-oob and --framegen-thread-name need --framegen M\n");
+		return false;
+	}
+	if (o.antiLag && o.framegen) {
+		fprintf(stderr, "vk_truth: --anti-lag cannot be combined with --framegen\n");
 		return false;
 	}
 	if (o.fgOob && !o.ll2) {
@@ -511,6 +522,9 @@ private:
 	uint64_t ll2Sleeps = 0;
 	double ll2SleepMs = 0;
 	PFN_vkGetPastPresentationTimingEXT pfnGetPastTiming = nullptr;
+	PFN_vkAntiLagUpdateAMD pfnAntiLagUpdate = nullptr;
+	uint64_t antiLagSleeps = 0;    // --anti-lag: INPUT stage updates, and the time spent in them
+	double antiLagSleepMs = 0;
 	PFN_vkGetSwapchainTimeDomainPropertiesEXT pfnGetTimeDomains = nullptr;
 
 	// Capabilities that were actually enabled
@@ -909,6 +923,11 @@ void App::createDevice()
 			hasPresentId1 = true;
 		}
 	}
+	if (opt.antiLag) {
+		if (!hasExt(avail, VK_AMD_ANTI_LAG_EXTENSION_NAME))
+			fatal(kExitVulkan, "--anti-lag: VK_AMD_anti_lag not supported");
+		exts.push_back(VK_AMD_ANTI_LAG_EXTENSION_NAME);
+	}
 	bool latestReady = false;
 	bool latestReadyKhr = hasExt(avail, VK_KHR_PRESENT_MODE_FIFO_LATEST_READY_EXTENSION_NAME);
 	bool latestReadyExt = hasExt(avail, VK_EXT_PRESENT_MODE_FIFO_LATEST_READY_EXTENSION_NAME);
@@ -930,6 +949,8 @@ void App::createDevice()
 	VkPhysicalDevicePresentIdFeaturesKHR fId1{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_ID_FEATURES_KHR };
 	VkPhysicalDevicePresentWaitFeaturesKHR fWait1{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_WAIT_FEATURES_KHR };
 	auto push = [&](auto &s) { s.pNext = chain; chain = &s; };
+	VkPhysicalDeviceAntiLagFeaturesAMD fAntiLag{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ANTI_LAG_FEATURES_AMD };
+	if (opt.antiLag) { fAntiLag.antiLag = VK_TRUE; push(fAntiLag); }
 	if (hasPresentId1) { fId1.presentId = VK_TRUE; push(fId1); }
 	if (hasPresentWait1) { fWait1.presentWait = VK_TRUE; push(fWait1); }
 	if (hasPresentId2) { fId2.presentId2 = VK_TRUE; push(fId2); }
@@ -975,6 +996,11 @@ void App::createDevice()
 		tci.semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE;
 		VkSemaphoreCreateInfo sci{ VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, &tci };
 		VK_CHECK(vkCreateSemaphore(device, &sci, nullptr, &ll2Sem));
+	}
+	if (opt.antiLag) {
+		pfnAntiLagUpdate = (PFN_vkAntiLagUpdateAMD)dp("vkAntiLagUpdateAMD");
+		if (!pfnAntiLagUpdate)
+			fatal(kExitVulkan, "--anti-lag: vkAntiLagUpdateAMD not available");
 	}
 	pfnGetPastTiming = (PFN_vkGetPastPresentationTimingEXT)dp("vkGetPastPresentationTimingEXT");
 	pfnGetTimeDomains = (PFN_vkGetSwapchainTimeDomainPropertiesEXT)dp("vkGetSwapchainTimeDomainPropertiesEXT");
@@ -2264,6 +2290,9 @@ void App::summary(double wallSeconds)
 	if (opt.ll2)
 		printf("[vk_truth] ll2: sleeps=%llu avg_sleep=%.3fms app_interval_us=%u\n", (unsigned long long)ll2Sleeps,
 		       ll2Sleeps ? ll2SleepMs / double(ll2Sleeps) : 0.0, opt.ll2IntervalUs);
+	if (opt.antiLag)
+		printf("[vk_truth] anti-lag: updates=%llu avg_sleep=%.3fms app_max_fps=%u\n", (unsigned long long)antiLagSleeps,
+		       antiLagSleeps ? antiLagSleepMs / double(antiLagSleeps) : 0.0, opt.antiLagFps);
 	{
 		// CPU time of the whole process (all threads, layers included): what a frame cap's spin costs.
 		rusage ru{};
@@ -2540,6 +2569,24 @@ int App::run()
 			ll2SleepMs += double(monotonicNs() - t0) / 1e6;
 		}
 
+		// 0b. Anti-Lag: the driver sleeps inside the INPUT stage update, before the frame samples input.
+		auto antiLagUpdate = [&](VkAntiLagStageAMD stage) {
+			VkAntiLagPresentationInfoAMD pi{ VK_STRUCTURE_TYPE_ANTI_LAG_PRESENTATION_INFO_AMD };
+			pi.stage = stage;
+			pi.frameIndex = frame + 1;
+			VkAntiLagDataAMD al{ VK_STRUCTURE_TYPE_ANTI_LAG_DATA_AMD };
+			al.mode = VK_ANTI_LAG_MODE_ON_AMD;
+			al.maxFPS = opt.antiLagFps;
+			al.pPresentationInfo = &pi;
+			pfnAntiLagUpdate(device, &al);
+		};
+		if (opt.antiLag) {
+			const uint64_t t0 = monotonicNs();
+			antiLagUpdate(VK_ANTI_LAG_STAGE_INPUT_AMD);
+			antiLagSleeps++;
+			antiLagSleepMs += double(monotonicNs() - t0) / 1e6;
+		}
+
 		// 1. pacing sleep against an absolute schedule
 		if (periodNs) {
 			if (!nextTarget || row.sleepStart > nextTarget + 2 * periodNs)
@@ -2591,6 +2638,8 @@ int App::run()
 			at("loop");
 			continue;
 		}
+		if (opt.antiLag)
+			antiLagUpdate(VK_ANTI_LAG_STAGE_PRESENT_AMD);
 		if (!presentImage(row, frame, 0)) {
 			// no image yet (window hidden or the driver is throttling) or out of date; the watchdog catches real stalls
 			continue;

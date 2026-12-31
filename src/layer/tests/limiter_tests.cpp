@@ -538,3 +538,16 @@ TEST(EdgeSync, ASpikeFallsBackToFrontEdgeForAWindow)
 	EXPECT_GT(pred.latencyMs[850], 9.0) << "after the spike: front edge";
 	EXPECT_LT(pred.latencyMs[1590], 4.0) << "windows later: just in time again";
 }
+
+TEST(CapPolicy, AntiLagMaxFps)
+{
+	EXPECT_EQ(antiLagFps(224.0), 224u);
+	EXPECT_EQ(antiLagFps(141.0005), 141u) << "a cap set in milli-fps rounds to the whole rate";
+	EXPECT_EQ(antiLagFps(59.94), 0u) << "maxFPS is whole: a fractional cap stays at the present";
+	EXPECT_EQ(antiLagFps(0.0), 0u);
+	EXPECT_EQ(antiLagFps(0.5), 0u);
+	EXPECT_EQ(mergedAntiLagFps(0, 141), 141u);
+	EXPECT_EQ(mergedAntiLagFps(60, 141), 60u) << "the game's own lower cap stays";
+	EXPECT_EQ(mergedAntiLagFps(200, 141), 141u);
+	EXPECT_EQ(mergedAntiLagFps(60, 0), 60u) << "no layer cap: the app's own";
+}
